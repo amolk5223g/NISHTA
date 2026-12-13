@@ -119,5 +119,4 @@ apps/student-portal/public/model/
 /setup-host.bat
 /setup-mac.sh
 /start_satark_lan.ps1
-/render.yaml
 /vercel.json

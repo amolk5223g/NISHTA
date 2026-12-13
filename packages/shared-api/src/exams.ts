@@ -8,6 +8,8 @@ import type {
   StudentQuestionAssignment,
 } from "@satark/shared-types";
 
+export type { SubmissionReviewResponse };
+
 export interface ExamSession {
   id: string;
   classroom_id: string;
@@ -15,6 +17,8 @@ export interface ExamSession {
   title: string;
   description?: string;
   exam_code: string;
+  is_access_code_enabled?: boolean;
+  has_joined?: boolean | null;
   duration_minutes: number;
   scheduled_start: string;
   actual_start?: string;
@@ -24,6 +28,8 @@ export interface ExamSession {
   policy_config: Record<string, any>;
   is_results_published?: boolean;
   passing_percentage?: number;
+  is_archived?: boolean;
+  archived_at?: string | null;
   created_at: string;
 }
 
@@ -36,7 +42,16 @@ export interface ExamActionResponse {
 export const examsApi = {
   list: () => apiClient<ExamSession[]>("/exams"),
 
+  getDashboardStats: () =>
+    apiClient<{ total_submissions: number; submissions_by_exam: Record<string, number> }>("/exams/dashboard/stats"),
+
   get: (id: string) => apiClient<ExamSession>(`/exams/${id}`),
+
+  delete: (id: string) =>
+    apiClient<{ status: string; archived: boolean; deleted: boolean; exam_id: string; message: string }>(
+      `/exams/${id}`,
+      { method: "DELETE" }
+    ),
 
   create: (payload: {
     classroom_id: string;
@@ -63,6 +78,23 @@ export const examsApi = {
     apiClient<ExamSession>(`/exams/${id}/join`, {
       method: "POST",
       body: JSON.stringify({ exam_code, device_id }),
+    }),
+
+  joinByCode: (exam_code: string, device_id?: string) =>
+    apiClient<ExamSession>("/exams/join-by-code", {
+      method: "POST",
+      body: JSON.stringify({ exam_code, device_id }),
+    }),
+
+  regenerateCode: (id: string) =>
+    apiClient<ExamSession>(`/exams/${id}/regenerate-code`, {
+      method: "POST",
+    }),
+
+  setAccessCodeStatus: (id: string, enabled: boolean) =>
+    apiClient<ExamSession>(`/exams/${id}/access-code-status`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
     }),
 
   start: (id: string) =>

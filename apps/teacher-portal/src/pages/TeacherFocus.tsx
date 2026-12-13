@@ -74,19 +74,24 @@ export const TeacherFocus: React.FC = () => {
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [showPendingAlertsOnly, setShowPendingAlertsOnly] = useState(true);
 
-  const loadAll = useCallback(async () => {
+  const classroomsLoadedRef = React.useRef(false);
+
+  const loadAll = useCallback(async (forceClassrooms = false) => {
     try {
-      const [clsList, crList, soloList] = await Promise.all([
+      const [clsList, soloList] = await Promise.all([
         focusApi.listClasses(),
-        classroomsApi.list().catch(() => []),
         focusApi.list().catch(() => []),
       ]);
       setClasses(clsList);
-      setClassrooms(crList);
       setSoloSessions(soloList.filter((s) => !s.focus_class_id));
 
-      if (!classroomId && crList.length > 0) {
-        setClassroomId(crList[0].id);
+      if (!classroomsLoadedRef.current || forceClassrooms) {
+        const crList = await classroomsApi.list().catch(() => []);
+        classroomsLoadedRef.current = true;
+        setClassrooms(crList);
+        if (!classroomId && crList.length > 0) {
+          setClassroomId(crList[0].id);
+        }
       }
 
       setSelectedClassId((prev) => {

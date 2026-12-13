@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Link, useLocation, useNavigate, Outlet } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { useRealtimeSocket } from "@/hooks/useRealtimeSocket";
+import { resolveApiAssetUrl } from "@satark/shared-api";
 import { notificationsApi } from "@/api/notifications";
 import {
   LayoutDashboard,
@@ -18,6 +19,8 @@ import {
   Search,
   Shield,
   Radio,
+  UserCircle2,
+  BookMarked,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -49,7 +52,7 @@ export const TeacherLayout: React.FC = () => {
 
   useEffect(() => {
     loadUnreadCount();
-  }, [location.pathname]);
+  }, []);
 
   const { isConnected } = useRealtimeSocket({
     channel: "teacher",
@@ -142,12 +145,14 @@ export const TeacherLayout: React.FC = () => {
   const navItems = [
     { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard },
     { label: "Course / Classrooms", path: "/classrooms", icon: Users },
+    { label: "Study Materials", path: "/notes", icon: BookMarked },
     { label: "Examinations", path: "/exams", icon: FileCheck },
     { label: "Question Bank", path: "/question-bank", icon: Database },
     { label: "Focus Class", path: "/focus", icon: Clock },
     { label: "Device Grid", path: "/devices", icon: Monitor },
     { label: "Integrity Alerts", path: "/alerts", icon: ShieldAlert },
     { label: "Notifications", path: "/notifications", icon: Bell },
+    { label: "My Profile", path: "/profile", icon: UserCircle2 },
   ];
 
   const handleLogout = () => {
@@ -262,11 +267,22 @@ export const TeacherLayout: React.FC = () => {
 
             <div className="mt-3 flex items-center justify-between px-2 pt-2 border-t border-stone-200/60">
               <div className="flex items-center gap-2 min-w-0">
-                <div className="w-7 h-7 rounded-full bg-[#F0FDF4] text-[#16A34A] font-bold text-xs flex items-center justify-center shrink-0">
-                  {userInitials}
-                </div>
+                {resolveApiAssetUrl(user?.teacher_profile?.avatar_url) ? (
+                  <img
+                    src={resolveApiAssetUrl(user?.teacher_profile?.avatar_url)}
+                    alt={user?.full_name || "Faculty"}
+                    className="w-7 h-7 rounded-full object-cover shrink-0 border border-emerald-200"
+                  />
+                ) : (
+                  <div className="w-7 h-7 rounded-full bg-[#F0FDF4] text-[#16A34A] font-bold text-xs flex items-center justify-center shrink-0">
+                    {userInitials}
+                  </div>
+                )}
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-slate-800 truncate">{user?.full_name || "Faculty"}</p>
+                  {user?.teacher_profile?.faculty_id && (
+                    <p className="text-[10px] font-mono text-stone-500 truncate">{user.teacher_profile.faculty_id}</p>
+                  )}
                 </div>
               </div>
               <button
@@ -330,9 +346,17 @@ export const TeacherLayout: React.FC = () => {
                     <span className="text-xs font-semibold text-slate-800 hidden sm:inline max-w-[120px] truncate">
                       {user?.full_name || "Faculty"}
                     </span>
-                    <div className="w-8 h-8 rounded-full bg-[#16A34A] text-white font-bold text-xs flex items-center justify-center shadow-xs">
-                      {userInitials}
-                    </div>
+                    {resolveApiAssetUrl(user?.teacher_profile?.avatar_url) ? (
+                      <img
+                        src={resolveApiAssetUrl(user?.teacher_profile?.avatar_url)}
+                        alt={user?.full_name || "Faculty"}
+                        className="w-8 h-8 rounded-full object-cover shadow-xs border border-emerald-200"
+                      />
+                    ) : (
+                      <div className="w-8 h-8 rounded-full bg-[#16A34A] text-white font-bold text-xs flex items-center justify-center shadow-xs">
+                        {userInitials}
+                      </div>
+                    )}
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-52 p-1.5 rounded-2xl shadow-lg border-stone-200">
@@ -341,6 +365,9 @@ export const TeacherLayout: React.FC = () => {
                     <div className="text-[11px] font-normal text-stone-500 truncate">{user?.email}</div>
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={() => navigate("/profile")} className="text-xs rounded-xl cursor-pointer">
+                    <UserCircle2 className="w-3.5 h-3.5 mr-2 text-[#16A34A]" /> My Profile
+                  </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => navigate("/dashboard")} className="text-xs rounded-xl cursor-pointer">
                     <LayoutDashboard className="w-3.5 h-3.5 mr-2 text-[#16A34A]" /> Dashboard
                   </DropdownMenuItem>

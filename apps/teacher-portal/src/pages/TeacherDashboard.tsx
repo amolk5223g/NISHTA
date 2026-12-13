@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { resolveApiAssetUrl } from "@satark/shared-api";
+import { useAuth } from "@/context/AuthContext";
 import { classroomsApi, Classroom } from "@/api/classrooms";
 import { examsApi, ExamSession, ExamSubmission } from "@/api/exams";
 import { devicesApi, Device } from "@/api/devices";
@@ -33,6 +35,7 @@ import {
 } from "recharts";
 
 export const TeacherDashboard: React.FC = () => {
+  const { user } = useAuth();
   const [loading, setLoading] = useState(true);
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
   const [exams, setExams] = useState<ExamSession[]>([]);
@@ -45,12 +48,13 @@ export const TeacherDashboard: React.FC = () => {
   const loadDashboardData = async () => {
     setLoading(true);
     try {
-      const [clsData, exmData, devData, focData, alrtData] = await Promise.all([
+      const [clsData, exmData, devData, focData, alrtData, subStats] = await Promise.all([
         classroomsApi.list().catch(() => []),
         examsApi.list().catch(() => []),
         devicesApi.list().catch(() => []),
         focusApi.list().catch(() => []),
         alertsApi.list().catch(() => []),
+        examsApi.getDashboardStats().catch(() => ({ total_submissions: 0, submissions_by_exam: {} })),
       ]);
 
       const validClassrooms = Array.isArray(clsData) ? clsData : [];
@@ -64,19 +68,7 @@ export const TeacherDashboard: React.FC = () => {
       setDevices(validDevices);
       setFocusSessions(validFocus);
       setAlerts(validAlerts);
-
-      if (validExams.length > 0) {
-        try {
-          const submissionPromises = validExams.slice(0, 10).map((e) =>
-            examsApi.getSubmissions(e.id).catch(() => [] as ExamSubmission[])
-          );
-          const allSubs = await Promise.all(submissionPromises);
-          const sum = allSubs.reduce((acc, curr) => acc + (Array.isArray(curr) ? curr.length : 0), 0);
-          setTotalSubmissionsCount(sum);
-        } catch {
-          setTotalSubmissionsCount(0);
-        }
-      }
+      setTotalSubmissionsCount(subStats?.total_submissions || 0);
     } catch {
       toast.error("Failed to load dashboard metrics");
     } finally {
@@ -126,6 +118,57 @@ export const TeacherDashboard: React.FC = () => {
 
   return (
     <div className="space-y-7 max-w-7xl mx-auto pb-6">
+      {/* FACULTY IDENTITY SUMMARY */}
+      <div className="rounded-2xl border border-stone-200/80 bg-[#FAF9F5] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          {resolveApiAssetUrl(user?.teacher_profile?.avatar_url) ? (
+            <img
+              src={resolveApiAssetUrl(user?.teacher_profile?.avatar_url)}
+              alt={user?.full_name || "Faculty"}
+              className="w-12 h-12 rounded-2xl object-cover border border-emerald-200 shrink-0"
+            />
+          ) : (
+            <div className="w-12 h-12 rounded-2xl bg-[#16A34A] text-white font-black text-base flex items-center justify-center shrink-0">
+              {(user?.full_name || "PR")
+                .split(" ")
+                .map((n) => n[0])
+                .slice(0, 2)
+                .join("")
+                .toUpperCase()}
+            </div>
+          )}
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
+                {user?.full_name || "Faculty Member"}
+              </h2>
+              {user?.teacher_profile?.faculty_id && (
+                <Badge variant="outline" className="font-mono text-[10px] font-bold border-emerald-200 bg-[#F0FDF4] text-[#16A34A]">
+                  ID: {user.teacher_profile.faculty_id}
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-stone-500 truncate mt-0.5">
+              {[
+                user?.teacher_profile?.designation,
+                user?.teacher_profile?.department,
+                user?.teacher_profile?.college_name,
+              ]
+                .filter(Boolean)
+                .join(" • ") || user?.email}
+            </p>
+          </div>
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => navigate("/profile")}
+          className="rounded-xl text-xs font-bold border-stone-300 self-start sm:self-auto shrink-0"
+        >
+          Manage Profile
+        </Button>
+      </div>
+
       {/* SECTION 1: OVERVIEW & PERFORMANCE */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-8 flex flex-col justify-between space-y-3">

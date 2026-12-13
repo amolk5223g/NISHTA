@@ -30,14 +30,31 @@ export const notesApi = {
   listStudentEnrolledNotes: (params?: {
     search?: string;
     category?: string;
+    subject?: string;
     classroom_id?: string;
   }) => {
     const q = new URLSearchParams();
     if (params?.search) q.set("search", params.search);
     if (params?.category) q.set("category", params.category);
+    if (params?.subject) q.set("subject", params.subject);
     if (params?.classroom_id) q.set("classroom_id", params.classroom_id);
     const qs = q.toString();
     return apiClient<ClassNote[]>(`/notes/student/enrolled${qs ? `?${qs}` : ""}`);
+  },
+
+  listAllTeacherNotes: (params?: {
+    classroom_id?: string;
+    subject?: string;
+    category?: string;
+    search?: string;
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.classroom_id) q.set("classroom_id", params.classroom_id);
+    if (params?.subject) q.set("subject", params.subject);
+    if (params?.category) q.set("category", params.category);
+    if (params?.search) q.set("search", params.search);
+    const qs = q.toString();
+    return apiClient<ClassNote[]>(`/notes/teacher/all${qs ? `?${qs}` : ""}`);
   },
 
   listClassroomNotes: (
@@ -58,6 +75,7 @@ export const notesApi = {
       title: string;
       description?: string;
       subject?: string;
+      topic?: string;
       category?: string;
       is_published?: boolean;
       file: File;
@@ -67,6 +85,7 @@ export const notesApi = {
     fd.append("title", payload.title);
     if (payload.description) fd.append("description", payload.description);
     if (payload.subject) fd.append("subject", payload.subject);
+    if (payload.topic) fd.append("topic", payload.topic);
     fd.append("category", payload.category || "Lecture Notes");
     fd.append("is_published", String(payload.is_published ?? true));
     fd.append("file", payload.file);
@@ -76,12 +95,13 @@ export const notesApi = {
   uploadBatchNotes: (
     classroomId: string,
     files: File[],
-    meta?: { category?: string; subject?: string; is_published?: boolean }
+    meta?: { category?: string; subject?: string; topic?: string; is_published?: boolean }
   ) => {
     const fd = new FormData();
     files.forEach((f) => fd.append("files", f));
     if (meta?.category) fd.append("category", meta.category);
     if (meta?.subject) fd.append("subject", meta.subject);
+    if (meta?.topic) fd.append("topic", meta.topic);
     fd.append("is_published", String(meta?.is_published ?? true));
     return formPost<ClassNote[]>(`/classrooms/${classroomId}/notes/batch`, fd);
   },
@@ -92,6 +112,7 @@ export const notesApi = {
       title?: string;
       description?: string;
       subject?: string;
+      topic?: string;
       category?: string;
       is_published?: boolean;
     }

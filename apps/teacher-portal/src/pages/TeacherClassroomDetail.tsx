@@ -15,7 +15,10 @@ import {
   Megaphone,
   UserMinus,
   Send,
-  AlertCircle
+  AlertCircle,
+  RefreshCw,
+  Ban,
+  CheckCircle2
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -82,6 +85,29 @@ export const TeacherClassroomDetail: React.FC = () => {
       setCopied(true);
       toast.success("Join code copied to clipboard");
       setTimeout(() => setCopied(false), 2000);
+    }
+  };
+
+  const handleRegenerateCode = async () => {
+    if (!classroom) return;
+    try {
+      const updated = await classroomsApi.regenerateCode(classroom.id);
+      setClassroom(updated);
+      toast.success("New classroom join code generated!");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to regenerate join code");
+    }
+  };
+
+  const handleToggleJoinCode = async () => {
+    if (!classroom) return;
+    const nextEnabled = classroom.is_join_code_enabled === false;
+    try {
+      const updated = await classroomsApi.setJoinCodeStatus(classroom.id, nextEnabled);
+      setClassroom(updated);
+      toast.success(nextEnabled ? "Classroom join code enabled" : "Classroom join code disabled");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to update join code status");
     }
   };
 
@@ -169,12 +195,27 @@ export const TeacherClassroomDetail: React.FC = () => {
           {/* PIN Card */}
           <div className="flex items-center gap-3 bg-muted/60 p-3 rounded-xl border border-border/50">
             <div>
-              <span className="text-[10px] uppercase font-bold text-muted-foreground block">Join PIN Code</span>
+              <span className="text-[10px] uppercase font-bold text-muted-foreground block">
+                Join PIN Code {classroom.is_join_code_enabled === false ? "(Disabled)" : ""}
+              </span>
               <span className="font-mono text-lg font-bold text-primary tracking-widest">{classroom.join_code}</span>
             </div>
             <Button size="sm" variant="outline" onClick={handleCopy} className="gap-1.5 text-xs">
               {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
               {copied ? "Copied" : "Copy"}
+            </Button>
+            <Button size="sm" variant="outline" onClick={handleRegenerateCode} title="Regenerate Join Code" className="gap-1 text-xs">
+              <RefreshCw className="w-3.5 h-3.5" />
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleToggleJoinCode}
+              title={classroom.is_join_code_enabled === false ? "Enable Join Code" : "Disable Join Code"}
+              className={`gap-1 text-xs ${classroom.is_join_code_enabled === false ? "text-emerald-600 border-emerald-200" : "text-rose-600 border-rose-200"}`}
+            >
+              {classroom.is_join_code_enabled === false ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Ban className="w-3.5 h-3.5" />}
+              {classroom.is_join_code_enabled === false ? "Enable" : "Disable"}
             </Button>
           </div>
 

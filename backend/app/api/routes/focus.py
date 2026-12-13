@@ -4,7 +4,8 @@ import string
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session, joinedload
 from backend.app.core.database import get_db
 from backend.app.core.dependencies import get_current_user, require_teacher
 from backend.app.models import (
@@ -59,14 +60,21 @@ def _serialize_focus_class(
     fc: FocusClass,
     db: Session,
     current_student_id: Optional[str] = None,
+    part_count_override: Optional[int] = None,
+    unack_count_override: Optional[int] = None,
+    my_part_override: Optional[FocusClassParticipant] = None,
 ) -> FocusClassResponse:
     part_count = (
-        db.query(FocusClassParticipant)
+        part_count_override
+        if part_count_override is not None
+        else db.query(FocusClassParticipant)
         .filter(FocusClassParticipant.focus_class_id == fc.id)
         .count()
     )
     unack_count = (
-        db.query(FocusClassAlert)
+        unack_count_override
+        if unack_count_override is not None
+        else db.query(FocusClassAlert)
         .filter(
             FocusClassAlert.focus_class_id == fc.id,
             FocusClassAlert.is_acknowledged == False,
@@ -75,7 +83,10 @@ def _serialize_focus_class(
     )
     my_status = None
     my_sess_id = None
-    if current_student_id:
+    if my_part_override is not None:
+        my_status = my_part_override.status
+        my_sess_id = my_part_override.focus_session_id
+    elif current_student_id:
         part = (
             db.query(FocusClassParticipant)
             .filter(
@@ -205,6 +216,55 @@ async def create_focus_class(
     return _serialize_focus_class(fc, db)
 
 
+def _batch_serialize_focus_classes(
+    classes: List[FocusClass],
+    db: Session,
+    current_student_id: Optional[str] = None,
+) -> List[FocusClassResponse]:
+    if not classes:
+        return []
+    class_ids = [fc.id for fc in classes]
+
+    part_counts = dict(
+        db.query(FocusClassParticipant.focus_class_id, func.count(FocusClassParticipant.id))
+        .filter(FocusClassParticipant.focus_class_id.in_(class_ids))
+        .group_by(FocusClassParticipant.focus_class_id)
+        .all()
+    )
+    unack_counts = dict(
+        db.query(FocusClassAlert.focus_class_id, func.count(FocusClassAlert.id))
+        .filter(
+            FocusClassAlert.focus_class_id.in_(class_ids),
+            FocusClassAlert.is_acknowledged == False,
+        )
+        .group_by(FocusClassAlert.focus_class_id)
+        .all()
+    )
+    my_parts = {}
+    if current_student_id:
+        for p in (
+            db.query(FocusClassParticipant)
+            .filter(
+                FocusClassParticipant.focus_class_id.in_(class_ids),
+                FocusClassParticipant.student_id == current_student_id,
+            )
+            .all()
+        ):
+            my_parts[p.focus_class_id] = p
+
+    return [
+        _serialize_focus_class(
+            fc,
+            db,
+            current_student_id=current_student_id,
+            part_count_override=int(part_counts.get(fc.id, 0)),
+            unack_count_override=int(unack_counts.get(fc.id, 0)),
+            my_part_override=my_parts.get(fc.id),
+        )
+        for fc in classes
+    ]
+
+
 @router.get("/classes", response_model=List[FocusClassResponse])
 def list_focus_classes(
     status_filter: Optional[str] = Query(None, alias="status"),
@@ -212,11 +272,15 @@ def list_focus_classes(
     db: Session = Depends(get_db),
 ):
     if current_user.role == "teacher":
-        query = db.query(FocusClass).filter(FocusClass.teacher_id == current_user.id)
+        query = (
+            db.query(FocusClass)
+            .options(joinedload(FocusClass.classroom), joinedload(FocusClass.teacher))
+            .filter(FocusClass.teacher_id == current_user.id)
+        )
         if status_filter:
             query = query.filter(FocusClass.status == status_filter)
         classes = query.order_by(FocusClass.created_at.desc()).all()
-        return [_serialize_focus_class(fc, db) for fc in classes]
+        return _batch_serialize_focus_classes(classes, db)
 
     enrolled_classroom_ids = [
         r.classroom_id
@@ -226,10 +290,8 @@ def list_focus_classes(
         r.focus_class_id
         for r in db.query(FocusClassParticipant).filter(FocusClassParticipant.student_id == current_user.id).all()
     ]
-    query = db.query(FocusClass)
+    query = db.query(FocusClass).options(joinedload(FocusClass.classroom), joinedload(FocusClass.teacher))
     if enrolled_classroom_ids or joined_class_ids:
-        from sqlalchemy import or_
-
         conditions = []
         if enrolled_classroom_ids:
             conditions.append(FocusClass.classroom_id.in_(enrolled_classroom_ids))
@@ -242,7 +304,7 @@ def list_focus_classes(
     if status_filter:
         query = query.filter(FocusClass.status == status_filter)
     classes = query.order_by(FocusClass.created_at.desc()).all()
-    return [_serialize_focus_class(fc, db, current_student_id=current_user.id) for fc in classes]
+    return _batch_serialize_focus_classes(classes, db, current_student_id=current_user.id)
 
 
 @router.get("/classes/{class_id}", response_model=FocusClassResponse)
@@ -548,6 +610,7 @@ def list_focus_class_participants(
 
     participants = (
         db.query(FocusClassParticipant)
+        .options(joinedload(FocusClassParticipant.student), joinedload(FocusClassParticipant.focus_session))
         .filter(FocusClassParticipant.focus_class_id == fc.id)
         .order_by(FocusClassParticipant.joined_at.asc())
         .all()
@@ -590,7 +653,10 @@ def list_focus_class_alerts(
     ]
     if not teacher_class_ids:
         return []
-    query = db.query(FocusClassAlert).filter(FocusClassAlert.focus_class_id.in_(teacher_class_ids))
+    query = db.query(FocusClassAlert).options(
+        joinedload(FocusClassAlert.student),
+        joinedload(FocusClassAlert.focus_class),
+    ).filter(FocusClassAlert.focus_class_id.in_(teacher_class_ids))
     if class_id:
         if class_id not in teacher_class_ids:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")

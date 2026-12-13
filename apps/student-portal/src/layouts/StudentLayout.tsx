@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { Link, useLocation, useNavigate, Outlet } from "react-router-dom";
+import { resolveApiAssetUrl } from "@satark/shared-api";
 import { useAuth } from "@/context/AuthContext";
 import { useRealtimeSocket } from "@/hooks/useRealtimeSocket";
 import {
@@ -15,7 +16,8 @@ import {
   Search,
   GraduationCap,
   Terminal,
-  BookMarked
+  BookMarked,
+  UserCircle2
 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -68,7 +70,25 @@ export const StudentLayout: React.FC = () => {
           description: msg.announcement || msg.message,
         });
       } else if (msg.type === "session_state_change" || msg.type === "exam_state_changed") {
-        toast.info(`Assessment State Updated: ${msg.status}`);
+        if (msg.status === "ended" || msg.status === "concluded") {
+          toast.warning("Examination Closed", {
+            description: msg.message || "The teacher has ended this examination. Your examination session has been closed.",
+          });
+        } else {
+          toast.info(`Assessment State Updated: ${msg.status}`);
+        }
+      } else if (msg.type === "exam_results_published") {
+        toast.success(`Results Published: ${msg.exam_title || "Examination"}`, {
+          description: "Your scores and PDF scorecard are now available.",
+          action: {
+            label: "View",
+            onClick: () => navigate(msg.exam_id ? `/exams/${msg.exam_id}` : "/exams"),
+          },
+        });
+      } else if (msg.type === "exam_deleted") {
+        toast.info("Examination Removed", {
+          description: msg.message || "An examination was deleted by your instructor.",
+        });
       } else if (msg.type === "exam_unlocked") {
         toast.success("Exam Unlocked", {
           description: msg.message || "Your proctor granted re-admission.",
@@ -86,6 +106,7 @@ export const StudentLayout: React.FC = () => {
     { label: "Focus Class", path: "/focus", icon: Target },
     { label: "Exam History", path: "/history", icon: History },
     { label: "Notifications", path: "/notifications", icon: Bell },
+    { label: "My Profile", path: "/profile", icon: UserCircle2 },
   ];
 
   const handleLogout = () => {
@@ -188,7 +209,7 @@ export const StudentLayout: React.FC = () => {
             </div>
             <div className="px-1">
               <p className="text-xs font-bold text-slate-900 truncate">{user?.full_name || "Student"}</p>
-              <p className="text-[11px] text-stone-500 truncate">{user?.email}</p>
+              <p className="text-[11px] text-stone-500 truncate">{user?.student_profile?.usn || user?.email}</p>
             </div>
             <Button
               variant="outline"
@@ -244,9 +265,17 @@ export const StudentLayout: React.FC = () => {
                   <span className="text-xs font-semibold text-slate-800 hidden sm:inline max-w-[120px] truncate">
                     {user?.full_name || "Student"}
                   </span>
-                  <div className="w-8 h-8 rounded-full bg-[#E58A1F] text-white font-bold text-xs flex items-center justify-center shadow-xs">
-                    {userInitials}
-                  </div>
+                  {resolveApiAssetUrl(user?.student_profile?.avatar_url) ? (
+                    <img
+                      src={resolveApiAssetUrl(user?.student_profile?.avatar_url)}
+                      alt={user?.full_name || "Student"}
+                      className="w-8 h-8 rounded-full object-cover shadow-xs border border-amber-200"
+                    />
+                  ) : (
+                    <div className="w-8 h-8 rounded-full bg-[#E58A1F] text-white font-bold text-xs flex items-center justify-center shadow-xs">
+                      {userInitials}
+                    </div>
+                  )}
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-52 p-1.5 rounded-2xl shadow-lg border-stone-200">
@@ -255,6 +284,9 @@ export const StudentLayout: React.FC = () => {
                   <div className="text-[11px] font-normal text-stone-500 truncate">{user?.email}</div>
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => navigate("/profile")} className="text-xs rounded-xl cursor-pointer">
+                  <UserCircle2 className="w-3.5 h-3.5 mr-2 text-[#D97706]" /> My Profile
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => navigate("/dashboard")} className="text-xs rounded-xl cursor-pointer">
                   <Home className="w-3.5 h-3.5 mr-2 text-[#D97706]" /> Dashboard
                 </DropdownMenuItem>

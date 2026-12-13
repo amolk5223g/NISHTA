@@ -84,6 +84,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
   const [uploadTitle, setUploadTitle] = useState("");
   const [uploadDescription, setUploadDescription] = useState("");
   const [uploadSubject, setUploadSubject] = useState(subjectCode || "");
+  const [uploadTopic, setUploadTopic] = useState("");
   const [uploadCategory, setUploadCategory] = useState("Lecture Notes");
   const [uploadIsPublished, setUploadIsPublished] = useState(true);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -105,6 +106,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
   const [editTitle, setEditTitle] = useState("");
   const [editDescription, setEditDescription] = useState("");
   const [editSubject, setEditSubject] = useState("");
+  const [editTopic, setEditTopic] = useState("");
   const [editCategory, setEditCategory] = useState("");
   const [editIsPublished, setEditIsPublished] = useState(true);
   const [savingEdit, setSavingEdit] = useState(false);
@@ -172,6 +174,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
         title: uploadTitle.trim(),
         description: uploadDescription.trim() || undefined,
         subject: uploadSubject.trim() || undefined,
+        topic: uploadTopic.trim() || undefined,
         category: uploadCategory,
         is_published: uploadIsPublished,
         file: selectedFile
@@ -193,6 +196,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
     setUploadTitle("");
     setUploadDescription("");
     setUploadSubject(subjectCode || "");
+    setUploadTopic("");
     setUploadCategory("Lecture Notes");
     setUploadIsPublished(true);
     setSelectedFile(null);
@@ -251,6 +255,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
     setEditTitle(note.title);
     setEditDescription(note.description || "");
     setEditSubject(note.subject || "");
+    setEditTopic(note.topic || "");
     setEditCategory(note.category);
     setEditIsPublished(note.is_published);
   };
@@ -264,6 +269,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
         title: editTitle.trim(),
         description: editDescription.trim() || undefined,
         subject: editSubject.trim() || undefined,
+        topic: editTopic.trim() || undefined,
         category: editCategory,
         is_published: editIsPublished
       });
@@ -625,7 +631,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
                 ref={fileInputRef}
                 type="file"
                 className="hidden"
-                accept=".pdf,.docx,.doc,.pptx,.ppt,.txt,.png,.jpg,.jpeg"
+                accept=".pdf,.docx,.doc,.pptx,.ppt,.txt,.png,.jpg,.jpeg,.webp,.gif"
                 onChange={handleFileSelect}
               />
               {selectedFile ? (
@@ -709,6 +715,19 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
                   className="h-10 rounded-xl text-xs border-stone-200/80"
                 />
               </div>
+            </div>
+
+            {/* Topic */}
+            <div>
+              <label className="text-xs font-bold text-slate-700 block mb-1">
+                Topic / Module <span className="text-stone-400 text-[10px] font-normal">(Optional)</span>
+              </label>
+              <Input
+                placeholder="e.g. TCP Congestion Control, Virtual Memory, Trees"
+                value={uploadTopic}
+                onChange={(e) => setUploadTopic(e.target.value)}
+                className="h-10 rounded-xl text-xs border-stone-200/80"
+              />
             </div>
 
             {/* Description */}
@@ -801,7 +820,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
                 type="file"
                 multiple
                 className="hidden"
-                accept=".pdf,.docx,.doc,.pptx,.ppt,.txt,.png,.jpg,.jpeg"
+                accept=".pdf,.docx,.doc,.pptx,.ppt,.txt,.png,.jpg,.jpeg,.webp,.gif"
                 onChange={handleBatchFileSelect}
               />
               <Upload className="w-8 h-8 text-stone-400 mx-auto mb-2" />
@@ -901,6 +920,9 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
             <DialogTitle className="text-base font-extrabold text-slate-900 flex items-center gap-2">
               <Edit3 className="w-4 h-4 text-blue-600" /> Edit Study Material Details
             </DialogTitle>
+            <DialogDescription className="text-xs text-stone-500">
+              Update metadata, category, or publication visibility for this study resource.
+            </DialogDescription>
           </DialogHeader>
 
           {editNote && (
@@ -940,6 +962,16 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
                     className="h-10 rounded-xl text-xs border-stone-200/80"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-700 block mb-1">Topic</label>
+                <Input
+                  placeholder="e.g. Unit 3: Paging & TLB"
+                  value={editTopic}
+                  onChange={(e) => setEditTopic(e.target.value)}
+                  className="h-10 rounded-xl text-xs border-stone-200/80"
+                />
               </div>
 
               <div>
@@ -1013,7 +1045,7 @@ export const ClassNotesManager: React.FC<ClassNotesManagerProps> = ({
                   ref={replaceFileInputRef}
                   type="file"
                   className="hidden"
-                  accept=".pdf,.docx,.doc,.pptx,.ppt,.txt,.png,.jpg,.jpeg"
+                  accept=".pdf,.docx,.doc,.pptx,.ppt,.txt,.png,.jpg,.jpeg,.webp,.gif"
                   onChange={(e) => {
                     if (e.target.files && e.target.files[0]) {
                       setReplacementFile(e.target.files[0]);

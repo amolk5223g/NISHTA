@@ -17,6 +17,8 @@ class GUID(TypeDecorator):
     cache_ok = True
 
     def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(PG_UUID(as_uuid=False))
         return dialect.type_descriptor(String(36))
 
     def process_bind_param(self, value, dialect):
@@ -39,13 +41,14 @@ def utc_now() -> datetime:
 
 
 class User(Base):
-    __tablename__ = "users"
+    __tablename__ = "profiles"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
     email = Column(String(255), unique=True, nullable=False, index=True)
     hashed_password = Column(String(255), nullable=True)
     full_name = Column(String(120), nullable=False)
     role = Column(String(20), nullable=False, index=True)  # 'teacher' or 'student'
+    phone_number = Column(String(30), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     face_enrolled = Column(Boolean, default=False, nullable=False)
     face_biometric_data = Column(Text, nullable=True)
@@ -68,10 +71,11 @@ class User(Base):
 class StudentProfile(Base):
     __tablename__ = "student_profiles"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    user_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
     usn = Column(String(50), unique=True, nullable=True, index=True)  # University Seat Number
     student_id_number = Column(String(50), nullable=True)  # synced with USN
+    phone_number = Column(String(30), nullable=True)
     college_name = Column(String(150), nullable=True)
     department = Column(String(100), nullable=True)
     branch_or_major = Column(String(100), nullable=True)
@@ -87,9 +91,10 @@ class StudentProfile(Base):
 class TeacherProfile(Base):
     __tablename__ = "teacher_profiles"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    user_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
     faculty_id = Column(String(50), unique=True, nullable=True, index=True)  # Teacher / Faculty ID
+    phone_number = Column(String(30), nullable=True)
     college_name = Column(String(150), nullable=True)
     department = Column(String(100), nullable=True)
     designation = Column(String(100), nullable=True)
@@ -103,12 +108,14 @@ class TeacherProfile(Base):
 class Classroom(Base):
     __tablename__ = "classrooms"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    teacher_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    teacher_id = Column(GUID(), ForeignKey("profiles.id", ondelete="RESTRICT"), nullable=False, index=True)
     title = Column(String(150), nullable=False)
     subject_code = Column(String(30), nullable=True)
     description = Column(Text, nullable=True)
     join_code = Column(String(8), unique=True, nullable=False, index=True)
+    join_code_hash = Column(String(128), nullable=True)
+    is_join_code_enabled = Column(Boolean, default=True, nullable=False)
     is_archived = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=utc_now, nullable=False)
 
@@ -123,9 +130,9 @@ class Classroom(Base):
 class ClassroomEnrollment(Base):
     __tablename__ = "classroom_enrollments"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    classroom_id = Column(String(36), ForeignKey("classrooms.id", ondelete="CASCADE"), nullable=False, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    classroom_id = Column(GUID(), ForeignKey("classrooms.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     enrolled_at = Column(DateTime, default=utc_now, nullable=False)
 
     __table_args__ = (
@@ -139,13 +146,13 @@ class ClassroomEnrollment(Base):
 class Device(Base):
     __tablename__ = "devices"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
     hardware_uuid = Column(String(100), unique=True, nullable=False, index=True)
     hostname = Column(String(120), nullable=True)
     os_type = Column(String(20), nullable=False)  # 'windows', 'linux', 'macos'
     os_version = Column(String(50), nullable=True)
     agent_version = Column(String(20), nullable=False)
-    owner_user_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    owner_user_id = Column(GUID(), ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True, index=True)
     last_heartbeat_at = Column(DateTime, nullable=True)
     status = Column(String(20), default="offline", nullable=False, index=True)  # 'connected', 'inactive', 'offline'
     created_at = Column(DateTime, default=utc_now, nullable=False)
@@ -158,9 +165,9 @@ class Device(Base):
 class DeviceSession(Base):
     __tablename__ = "device_sessions"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    device_id = Column(String(36), ForeignKey("devices.id", ondelete="RESTRICT"), nullable=False, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    device_id = Column(GUID(), ForeignKey("devices.id", ondelete="RESTRICT"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="RESTRICT"), nullable=False, index=True)
     session_id = Column(String(36), nullable=False, index=True)  # exam_sessions.id or focus_sessions.id
     mode = Column(String(10), nullable=False)  # 'exam' or 'focus'
     connected_at = Column(DateTime, default=utc_now, nullable=False)
@@ -174,12 +181,14 @@ class DeviceSession(Base):
 class ExamSession(Base):
     __tablename__ = "exam_sessions"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    classroom_id = Column(String(36), ForeignKey("classrooms.id", ondelete="RESTRICT"), nullable=False, index=True)
-    teacher_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    classroom_id = Column(GUID(), ForeignKey("classrooms.id", ondelete="RESTRICT"), nullable=False, index=True)
+    teacher_id = Column(GUID(), ForeignKey("profiles.id", ondelete="RESTRICT"), nullable=False, index=True)
     title = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
     exam_code = Column(String(10), unique=True, nullable=False, index=True)
+    exam_code_hash = Column(String(128), nullable=True)
+    is_access_code_enabled = Column(Boolean, default=True, nullable=False)
     duration_minutes = Column(Integer, default=60, nullable=False)
     scheduled_start = Column(DateTime, nullable=False)
     actual_start = Column(DateTime, nullable=True)
@@ -189,6 +198,8 @@ class ExamSession(Base):
     policy_config = Column(JSON, default=dict, nullable=False)  # Configurable rules (window_blur, blacklist, etc.)
     is_results_published = Column(Boolean, default=False, nullable=False)
     passing_percentage = Column(Integer, default=40, nullable=False)
+    is_archived = Column(Boolean, default=False, nullable=False, index=True)
+    archived_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utc_now, nullable=False)
 
     classroom = relationship("Classroom", back_populates="exams")
@@ -200,15 +211,35 @@ class ExamSession(Base):
     media_session = relationship("ExamMediaSession", back_populates="exam", uselist=False, cascade="all, delete-orphan")
     media_requests = relationship("MediaShareRequest", back_populates="exam", cascade="all, delete-orphan")
     media_participants = relationship("MediaSessionParticipant", back_populates="exam", cascade="all, delete-orphan")
+    participations = relationship("ExamParticipation", back_populates="exam", cascade="all, delete-orphan")
+
+
+class ExamParticipation(Base):
+    __tablename__ = "exam_participations"
+
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    exam_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    device_id = Column(GUID(), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String(20), default="joined", nullable=False)  # 'joined', 'submitted', 'locked'
+    access_verified_at = Column(DateTime, default=utc_now, nullable=False)
+    joined_at = Column(DateTime, default=utc_now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("exam_id", "student_id", name="uq_exam_student_participation"),
+    )
+
+    exam = relationship("ExamSession", back_populates="participations")
+    student = relationship("User")
 
 
 class FocusSession(Base):
     __tablename__ = "focus_sessions"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    classroom_id = Column(String(36), ForeignKey("classrooms.id", ondelete="SET NULL"), nullable=True, index=True)
-    focus_class_id = Column(String(36), ForeignKey("focus_classes.id", ondelete="SET NULL"), nullable=True, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    classroom_id = Column(GUID(), ForeignKey("classrooms.id", ondelete="SET NULL"), nullable=True, index=True)
+    focus_class_id = Column(GUID(), ForeignKey("focus_classes.id", ondelete="SET NULL"), nullable=True, index=True)
     goal_title = Column(String(200), nullable=False)
     planned_duration_minutes = Column(Integer, default=25, nullable=False)
     actual_focus_seconds = Column(Integer, default=0, nullable=False)
@@ -232,9 +263,9 @@ class FocusSession(Base):
 class FocusClass(Base):
     __tablename__ = "focus_classes"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    classroom_id = Column(String(36), ForeignKey("classrooms.id", ondelete="CASCADE"), nullable=False, index=True)
-    teacher_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    classroom_id = Column(GUID(), ForeignKey("classrooms.id", ondelete="CASCADE"), nullable=False, index=True)
+    teacher_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String(150), nullable=False)
     description = Column(Text, nullable=True)
     class_code = Column(String(12), unique=True, nullable=False, index=True)
@@ -256,10 +287,10 @@ class FocusClass(Base):
 class FocusClassParticipant(Base):
     __tablename__ = "focus_class_participants"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    focus_class_id = Column(String(36), ForeignKey("focus_classes.id", ondelete="CASCADE"), nullable=False, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    focus_session_id = Column(String(36), ForeignKey("focus_sessions.id", ondelete="SET NULL"), nullable=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    focus_class_id = Column(GUID(), ForeignKey("focus_classes.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    focus_session_id = Column(GUID(), ForeignKey("focus_sessions.id", ondelete="SET NULL"), nullable=True)
     status = Column(String(30), default="joined", nullable=False)  # 'joined', 'active', 'paused', 'completed'
     presence_status = Column(String(30), default="waiting", nullable=False)  # 'waiting', 'focused', 'looking_away', 'moved_from_desk', 'tab_switched', 'completed'
     joined_at = Column(DateTime, default=utc_now, nullable=False)
@@ -277,10 +308,10 @@ class FocusClassParticipant(Base):
 class FocusClassAlert(Base):
     __tablename__ = "focus_class_alerts"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    focus_class_id = Column(String(36), ForeignKey("focus_classes.id", ondelete="CASCADE"), nullable=False, index=True)
-    focus_session_id = Column(String(36), ForeignKey("focus_sessions.id", ondelete="SET NULL"), nullable=True, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    focus_class_id = Column(GUID(), ForeignKey("focus_classes.id", ondelete="CASCADE"), nullable=False, index=True)
+    focus_session_id = Column(GUID(), ForeignKey("focus_sessions.id", ondelete="SET NULL"), nullable=True, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     alert_type = Column(String(50), nullable=False)  # 'tab_switch', 'window_blur', 'moved_from_desk', 'looking_away'
     severity = Column(String(20), default="high", nullable=False)
     description = Column(Text, nullable=False)
@@ -297,10 +328,10 @@ class FocusClassAlert(Base):
 class ActivityEvent(Base):
     __tablename__ = "activity_events"
 
-    id = Column(String(36), primary_key=True)  # event_id (UUIDv4) for duplicate rejection
-    device_id = Column(String(36), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True)
-    classroom_id = Column(String(36), ForeignKey("classrooms.id", ondelete="SET NULL"), nullable=True, index=True)
+    id = Column(GUID(), primary_key=True)  # event_id (UUIDv4) for duplicate rejection
+    device_id = Column(GUID(), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="RESTRICT"), nullable=False, index=True)
+    classroom_id = Column(GUID(), ForeignKey("classrooms.id", ondelete="SET NULL"), nullable=True, index=True)
     session_id = Column(String(36), nullable=False, index=True)
     mode = Column(String(10), nullable=False)  # 'exam' or 'focus'
     event_category = Column(String(30), nullable=False)  # 'activity_event', 'heartbeat', 'connectivity_event'
@@ -318,17 +349,17 @@ class ActivityEvent(Base):
 class Alert(Base):
     __tablename__ = "alerts"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    session_id = Column(String(36), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    device_id = Column(String(36), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True)
-    primary_event_id = Column(String(36), ForeignKey("activity_events.id", ondelete="SET NULL"), nullable=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    session_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    device_id = Column(GUID(), ForeignKey("devices.id", ondelete="SET NULL"), nullable=True, index=True)
+    primary_event_id = Column(GUID(), ForeignKey("activity_events.id", ondelete="SET NULL"), nullable=True)
     alert_type = Column(String(50), nullable=False)
     severity = Column(String(20), nullable=False)  # 'low', 'medium', 'high', 'critical'
     description = Column(Text, nullable=False)
     evidence_summary = Column(JSON, default=dict, nullable=True)
     is_acknowledged = Column(Boolean, default=False, nullable=False, index=True)
-    acknowledged_by = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    acknowledged_by = Column(GUID(), ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
     acknowledged_at = Column(DateTime, nullable=True)
     proctor_notes = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now, nullable=False)
@@ -342,8 +373,8 @@ class Alert(Base):
 class Notification(Base):
     __tablename__ = "notifications"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    user_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String(150), nullable=False)
     message = Column(Text, nullable=False)
     notification_type = Column(String(30), nullable=False)  # 'exam_announcement', 'focus_nudge', 'security'
@@ -356,8 +387,8 @@ class Notification(Base):
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    actor_user_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    actor_user_id = Column(GUID(), ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True, index=True)
     action = Column(String(80), nullable=False)  # 'EXAM_STARTED', 'ALERT_ACKNOWLEDGED', etc.
     target_resource = Column(String(80), nullable=True)
     ip_address = Column(String(45), nullable=True)
@@ -370,9 +401,10 @@ class AuditLog(Base):
 class ExamQuestion(Base):
     __tablename__ = "exam_questions"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    exam_id = Column(String(36), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    question_type = Column(String(20), default="mcq", nullable=False)  # 'mcq', 'multiple_select', 'true_false', 'short_answer'
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    exam_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_type = Column(String(20), default="mcq", nullable=False)  # 'mcq', 'multiple_select', 'true_false', 'short_answer', 'coding'
+    title = Column(String(200), nullable=True)
     question_text = Column(Text, nullable=False)
     options = Column(JSON, nullable=False)  # List[str]
     correct_option_index = Column(Integer, nullable=True)  # for mcq and true_false
@@ -381,6 +413,8 @@ class ExamQuestion(Base):
     order_num = Column(Integer, default=1, nullable=False)
     explanation = Column(Text, nullable=True)
     test_cases = Column(JSON, default=list, nullable=True)  # List of dicts: {"input": str, "expected_output": str, "is_hidden": bool, "marks": int}
+    input_format = Column(Text, nullable=True)
+    output_format = Column(Text, nullable=True)
     constraints = Column(Text, nullable=True)
     sample_input = Column(Text, nullable=True)
     sample_output = Column(Text, nullable=True)
@@ -396,9 +430,9 @@ class ExamQuestion(Base):
 class ExamSubmission(Base):
     __tablename__ = "exam_submissions"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    exam_id = Column(String(36), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    exam_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     score = Column(Integer, default=0, nullable=False)
     total_marks = Column(Integer, default=0, nullable=False)
     percentage = Column(Integer, default=0, nullable=False)
@@ -421,11 +455,11 @@ class ExamSubmission(Base):
 class StudentAnswer(Base):
     __tablename__ = "student_answers"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    submission_id = Column(String(36), ForeignKey("exam_submissions.id", ondelete="CASCADE"), nullable=True, index=True)
-    exam_id = Column(String(36), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    question_id = Column(String(36), ForeignKey("exam_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    submission_id = Column(GUID(), ForeignKey("exam_submissions.id", ondelete="CASCADE"), nullable=True, index=True)
+    exam_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_id = Column(GUID(), ForeignKey("exam_questions.id", ondelete="CASCADE"), nullable=False, index=True)
     selected_option_index = Column(Integer, nullable=True)
     selected_options = Column(JSON, default=list, nullable=True)  # List[int] for multi-select
     text_answer = Column(Text, nullable=True)  # string for short_answer
@@ -451,10 +485,10 @@ class StudentAnswer(Base):
 class StudentQuestionAssignment(Base):
     __tablename__ = "student_question_assignments"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    exam_id = Column(String(36), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    student_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    question_id = Column(String(36), ForeignKey("exam_questions.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    exam_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    question_id = Column(GUID(), ForeignKey("exam_questions.id", ondelete="CASCADE"), nullable=False, index=True)
     assigned_at = Column(DateTime, default=utc_now, nullable=False)
 
     __table_args__ = (
@@ -470,7 +504,7 @@ class QuestionBank(Base):
     __tablename__ = "question_banks"
 
     id = Column(GUID(), primary_key=True, default=generate_uuid)
-    teacher_id = Column(GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    teacher_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String(150), nullable=False)
     subject = Column(String(100), nullable=False, index=True)
     topic = Column(String(100), nullable=True)
@@ -534,8 +568,8 @@ class MediaShareRequest(Base):
 
     id = Column(GUID(), primary_key=True, default=generate_uuid)
     exam_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    student_id = Column(GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    teacher_id = Column(GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    teacher_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     status = Column(String(20), default="pending", nullable=False)  # 'pending', 'approved', 'rejected', 'sharing', 'stopped'
     requested_at = Column(DateTime, default=utc_now, nullable=False)
     responded_at = Column(DateTime, nullable=True)
@@ -550,11 +584,12 @@ class MediaSessionParticipant(Base):
 
     id = Column(GUID(), primary_key=True, default=generate_uuid)
     exam_id = Column(GUID(), ForeignKey("exam_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    user_id = Column(GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     role = Column(String(20), nullable=False)  # 'teacher', 'student'
     is_sharing_screen = Column(Boolean, default=False, nullable=False)
     is_camera_on = Column(Boolean, default=False, nullable=False)
     is_camera_streaming = Column(Boolean, default=False, nullable=False)
+    camera_status = Column(String(30), default="disabled", nullable=False)  # 'enabled', 'disabled', 'unavailable'
     connection_status = Column(String(20), default="connected", nullable=False)  # 'connected', 'disconnected'
     joined_at = Column(DateTime, default=utc_now, nullable=False)
     left_at = Column(DateTime, nullable=True)
@@ -567,7 +602,7 @@ class PracticeFile(Base):
     __tablename__ = "practice_files"
 
     id = Column(GUID(), primary_key=True, default=generate_uuid)
-    user_id = Column(GUID(), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     language = Column(String(20), nullable=False, index=True)  # 'c', 'cpp', 'java', 'python'
     filename = Column(String(100), nullable=False)
     code = Column(Text, nullable=False, default="")
@@ -586,12 +621,13 @@ class PracticeFile(Base):
 class ClassNote(Base):
     __tablename__ = "class_notes"
 
-    id = Column(String(36), primary_key=True, default=generate_uuid)
-    classroom_id = Column(String(36), ForeignKey("classrooms.id", ondelete="CASCADE"), nullable=False, index=True)
-    teacher_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(GUID(), primary_key=True, default=generate_uuid)
+    classroom_id = Column(GUID(), ForeignKey("classrooms.id", ondelete="CASCADE"), nullable=False, index=True)
+    teacher_id = Column(GUID(), ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String(200), nullable=False)
     description = Column(Text, nullable=True)
     subject = Column(String(100), nullable=True)
+    topic = Column(String(150), nullable=True)
     category = Column(String(50), nullable=False, default="Lecture Notes")  # 'Lecture Notes', 'Syllabus', 'Reference', 'Assignment', 'Worksheet', 'Cheatsheet'
     original_filename = Column(String(255), nullable=False)
     stored_filename = Column(String(255), nullable=False)

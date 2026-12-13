@@ -1,6 +1,10 @@
 import time
+import hmac
+import hashlib
 import secrets
 import logging
+from collections import deque
+from threading import Lock
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 import jwt
@@ -10,16 +14,59 @@ from backend.app.core.config import settings
 
 logger = logging.getLogger("security")
 
-# Supabase Asymmetric JWKS Client
+# Supabase Asymmetric JWKS Client (initialized only when SUPABASE_URL / SUPABASE_JWKS_URL is configured)
+_jwks_url = settings.effective_supabase_jwks_url()
 try:
-    _supabase_jwks_client = PyJWKClient(settings.SUPABASE_JWKS_URL)
+    _supabase_jwks_client = PyJWKClient(_jwks_url) if _jwks_url else None
 except Exception as e:
     logger.warning(f"Could not initialize Supabase JWKS client: {e}")
     _supabase_jwks_client = None
 
-# In-memory single-use WebSocket ticket storage: { ticket: { user_id, role, channel, expires_at } }
+# In-memory single-use WebSocket ticket & rate-limit storage
 _ws_ticket_store: Dict[str, Dict[str, Any]] = {}
 _pairing_code_store: Dict[str, Dict[str, Any]] = {}
+_rate_limit_store: Dict[str, deque] = {}
+_rate_limit_lock = Lock()
+
+
+def hash_access_code(code: str) -> str:
+    """Computes a server-keyed HMAC-SHA256 digest for class/exam access codes."""
+    cleaned = (code or "").strip().upper().encode("utf-8")
+    key = (settings.SECRET_KEY or "examguard-default-hmac").encode("utf-8")
+    return hmac.new(key, cleaned, hashlib.sha256).hexdigest()
+
+
+def verify_access_code(plain_code: str, stored_hash: Optional[str], fallback_plain: Optional[str] = None) -> bool:
+    """Constant-time verification against hashed access code (or legacy plain fallback during migration)."""
+    cleaned = (plain_code or "").strip().upper()
+    if not cleaned:
+        return False
+    if stored_hash:
+        return hmac.compare_digest(hash_access_code(cleaned), stored_hash)
+    if fallback_plain:
+        return hmac.compare_digest(cleaned, fallback_plain.strip().upper())
+    return False
+
+
+def check_access_code_rate_limit(bucket_key: str) -> bool:
+    """
+    Sliding-window rate limiter for class/exam join code attempts.
+    Returns True if allowed, False if caller exceeded MAX attempts in window.
+    """
+    now = time.time()
+    max_attempts = getattr(settings, "ACCESS_CODE_RATE_LIMIT", 8)
+    window_sec = getattr(settings, "ACCESS_CODE_RATE_WINDOW_SEC", 60)
+    with _rate_limit_lock:
+        dq = _rate_limit_store.get(bucket_key)
+        if dq is None:
+            dq = deque()
+            _rate_limit_store[bucket_key] = dq
+        while dq and dq[0] < now - window_sec:
+            dq.popleft()
+        if len(dq) >= max_attempts:
+            return False
+        dq.append(now)
+        return True
 
 
 def generate_pairing_code(student_id: str, expires_seconds: int = 600) -> str:
@@ -154,18 +201,65 @@ def decode_supabase_jwks_token(token: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def decode_supabase_hs256_token(token: str) -> Optional[Dict[str, Any]]:
+    """
+    Validates HS256 JWT tokens issued by Supabase Auth using SUPABASE_JWT_SECRET.
+    """
+    jwt_secret = getattr(settings, "SUPABASE_JWT_SECRET", None)
+    if not jwt_secret:
+        return None
+    try:
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != "HS256":
+            return None
+        payload = jwt.decode(
+            token,
+            jwt_secret,
+            algorithms=["HS256"],
+            audience="authenticated",
+            options={"verify_exp": True}
+        )
+        if not payload.get("sub"):
+            return None
+        user_metadata = payload.get("user_metadata", {}) or {}
+        app_metadata = payload.get("app_metadata", {}) or {}
+        # Role resolution: only trust verified app_metadata or teacher_verified flag, default student
+        assigned_role = app_metadata.get("role") or (
+            "teacher"
+            if user_metadata.get("role") == "teacher" and user_metadata.get("teacher_verified") is True
+            else "student"
+        )
+        return {
+            "sub": payload.get("sub"),
+            "email": payload.get("email"),
+            "role": assigned_role,
+            "full_name": user_metadata.get("full_name") or user_metadata.get("name") or payload.get("email"),
+            "is_supabase": True,
+            "aud": payload.get("aud")
+        }
+    except Exception as e:
+        logger.debug(f"Supabase HS256 token decode skipped/failed: {e}")
+        return None
+
+
 def decode_access_token(token: str) -> Optional[Dict[str, Any]]:
     """
-    Decodes tokens:
-    1. First checks Supabase Auth asymmetric JWKS (ES256/RS256).
-    2. Falls back to device agent scoped HMAC tokens and local auth tokens.
+    Decodes tokens in order:
+    1. Supabase Auth asymmetric JWKS (ES256/RS256).
+    2. Supabase Auth symmetric HS256 JWT secret (when SUPABASE_JWT_SECRET is set).
+    3. Local backend HMAC / device agent tokens signed with SECRET_KEY.
     """
     # 1. Try Supabase JWKS token
     supabase_payload = decode_supabase_jwks_token(token)
     if supabase_payload:
         return supabase_payload
 
-    # 2. Fall back to local HMAC / Device agent token
+    # 2. Try Supabase HS256 JWT token
+    supabase_hs_payload = decode_supabase_hs256_token(token)
+    if supabase_hs_payload:
+        return supabase_hs_payload
+
+    # 3. Fall back to local HMAC / Device agent token
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         return payload

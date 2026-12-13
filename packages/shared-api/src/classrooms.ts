@@ -44,6 +44,17 @@ export const classroomsApi = {
       `/classrooms/${classroomId}/leave`,
       { method: "DELETE" }
     ),
+
+  regenerateCode: (classroomId: string) =>
+    apiClient<Classroom>(`/classrooms/${classroomId}/regenerate-code`, {
+      method: "POST",
+    }),
+
+  setJoinCodeStatus: (classroomId: string, enabled: boolean) =>
+    apiClient<Classroom>(`/classrooms/${classroomId}/join-code-status`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    }),
 };
 
 export type { Classroom, EnrolledStudent } from "@satark/shared-types";

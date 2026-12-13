@@ -2,7 +2,7 @@ import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
 // Supabase project root URL (without /rest/v1/)
 export const SUPABASE_URL =
-  (import.meta as any).env?.VITE_SUPABASE_URL || "https://ugsizlimcnxtbzkwficf.supabase.co";
+  (import.meta as any).env?.VITE_SUPABASE_URL || "";
 
 // Publishable Key (safe for public browser & mobile client)
 export const SUPABASE_PUBLISHABLE_KEY =
@@ -14,7 +14,7 @@ let supabaseClient: SupabaseClient | null = null;
 
 export const getSupabase = (): SupabaseClient | null => {
   if (!supabaseClient) {
-    if (!SUPABASE_PUBLISHABLE_KEY || typeof SUPABASE_PUBLISHABLE_KEY !== "string" || SUPABASE_PUBLISHABLE_KEY.trim() === "") {
+    if (!SUPABASE_URL || !SUPABASE_URL.trim() || !SUPABASE_PUBLISHABLE_KEY || typeof SUPABASE_PUBLISHABLE_KEY !== "string" || SUPABASE_PUBLISHABLE_KEY.trim() === "") {
       console.warn(
         "VITE_SUPABASE_PUBLISHABLE_KEY is not configured. Falling back to local backend auth mode."
       );

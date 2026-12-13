@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
 
 export const StudentExams: React.FC = () => {
@@ -27,6 +27,8 @@ export const StudentExams: React.FC = () => {
   const [selectedExam, setSelectedExam] = useState<ExamSession | null>(null);
   const [pin, setPin] = useState("");
   const [joining, setJoining] = useState(false);
+  const [directCode, setDirectCode] = useState("");
+  const [joiningByCode, setJoiningByCode] = useState(false);
 
   // Categorized Examination Navigation (No generic 'All Exams')
   const [examCategory, setExamCategory] = useState<"lab" | "theory">("lab");
@@ -37,7 +39,15 @@ export const StudentExams: React.FC = () => {
   const loadExams = async () => {
     try {
       const data = await examsApi.list();
-      setExams(Array.isArray(data) ? data : []);
+      const valid = Array.isArray(data) ? data : [];
+      setExams(valid);
+      if (valid.length > 0) {
+        const hasLab = valid.some((e) => e.exam_type === "lab" || e.policy_config?.exam_type === "lab");
+        const hasTheory = valid.some((e) => !(e.exam_type === "lab" || e.policy_config?.exam_type === "lab"));
+        if (!hasLab && hasTheory) {
+          setExamCategory("theory");
+        }
+      }
     } catch {
       toast.error("Failed to load examinations");
     } finally {
@@ -47,23 +57,27 @@ export const StudentExams: React.FC = () => {
 
   useEffect(() => {
     loadExams();
+    const handleWsEvent = (ev: Event) => {
+      const msg = (ev as CustomEvent).detail;
+      if (!msg?.type) return;
+      if (msg.type === "exam_deleted" && msg.exam_id) {
+        setExams((prev) => prev.filter((item) => item.id !== msg.exam_id));
+      } else if (
+        msg.type === "exam_results_published" ||
+        msg.type === "exam_state_changed" ||
+        msg.type === "exam_time_granted"
+      ) {
+        loadExams();
+      }
+    };
+    window.addEventListener("satark-student-ws", handleWsEvent);
+    return () => window.removeEventListener("satark-student-ws", handleWsEvent);
   }, []);
 
-  // Mutually Exclusive Examination Status Evaluator
+  // Mutually Exclusive Examination Status Evaluator (authoritative backend status)
   const getExamStatus = (e: ExamSession): "active" | "scheduled" | "ended" => {
     if (e.status === "ended" || e.actual_end) return "ended";
-    const now = Date.now();
-    const startTime = e.scheduled_start ? new Date(e.scheduled_start).getTime() : now;
-    const effectiveStart = e.actual_start ? new Date(e.actual_start).getTime() : startTime;
-    const endTime = effectiveStart + (e.duration_minutes * 60 * 1000);
-
-    if (e.status === "active") {
-      if (now > endTime) return "ended";
-      return "active";
-    }
-
-    if (now > endTime) return "ended";
-    if (now < startTime || e.status === "scheduled" || e.status === "draft") return "scheduled";
+    if (e.status === "active" || e.status === "paused") return "active";
     return "scheduled";
   };
 
@@ -106,6 +120,26 @@ export const StudentExams: React.FC = () => {
     }
   };
 
+  const handleJoinExamByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!directCode.trim()) return;
+    setJoiningByCode(true);
+    try {
+      const joinedExam = await examsApi.joinByCode(directCode.trim().toUpperCase());
+      toast.success(`Access verified for "${joinedExam.title}"!`);
+      setDirectCode("");
+      const destination =
+        joinedExam.exam_type === "lab" || joinedExam.policy_config?.exam_type === "lab"
+          ? `/compiler?examId=${joinedExam.id}`
+          : `/exams/${joinedExam.id}`;
+      navigate(destination);
+    } catch (err: any) {
+      toast.error(err.message || "Invalid or disabled examination access code.");
+    } finally {
+      setJoiningByCode(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[50vh] gap-3">
@@ -117,14 +151,37 @@ export const StudentExams: React.FC = () => {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-8 antialiased font-sans">
-      {/* Header Banner */}
-      <div>
-        <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
-          Examinations Portal
-        </h1>
-        <p className="text-xs text-stone-500 mt-0.5">
-          Access your scheduled Lab and Theory assessments. Enter your instructor's PIN to sit for active examinations.
-        </p>
+      {/* Header Banner + Direct Access Code Entry */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
+            Examinations Portal
+          </h1>
+          <p className="text-xs text-stone-500 mt-0.5">
+            Access your scheduled Lab and Theory assessments. Enter your instructor&apos;s PIN to sit for active examinations.
+          </p>
+        </div>
+
+        <form
+          onSubmit={handleJoinExamByCode}
+          className="flex items-center gap-2 bg-white p-2 rounded-2xl border border-stone-200/80 shadow-xs w-full lg:w-auto"
+        >
+          <KeyRound className="w-4 h-4 text-[#D97706] ml-2 shrink-0" />
+          <Input
+            placeholder="Enter Exam Access Code..."
+            value={directCode}
+            onChange={(e) => setDirectCode(e.target.value.toUpperCase())}
+            className="h-9 border-0 bg-transparent font-mono uppercase text-xs tracking-wider focus-visible:ring-0 w-full sm:w-48"
+            maxLength={12}
+          />
+          <Button
+            type="submit"
+            disabled={joiningByCode || !directCode.trim()}
+            className="h-9 px-4 rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white font-bold text-xs shrink-0"
+          >
+            {joiningByCode ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Enter Exam"}
+          </Button>
+        </form>
       </div>
 
       {/* Top-Level Category Selector: Lab Examinations vs Theory Examinations (Generic 'All Exams' Removed) */}
@@ -340,15 +397,26 @@ export const StudentExams: React.FC = () => {
                       View Submission (Results Pending)
                     </Button>
                   ) : computedStatus === "active" ? (
-                    <Button
-                      onClick={() => {
-                        setSelectedExam(ex);
-                        setPin("");
-                      }}
-                      className="w-full font-bold text-xs gap-1.5 rounded-xl h-9 shadow-xs bg-[#D97706] hover:bg-[#B45309] text-white"
-                    >
-                      <KeyRound className="w-3.5 h-3.5" /> Enter Exam PIN & Start
-                    </Button>
+                    ex.has_joined ? (
+                      <Button
+                        onClick={() =>
+                          navigate(isLab ? `/compiler?examId=${ex.id}` : `/exams/${ex.id}`)
+                        }
+                        className="w-full font-bold text-xs gap-1.5 rounded-xl h-9 shadow-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                      >
+                        <ArrowRight className="w-3.5 h-3.5" /> Resume Exam Workspace
+                      </Button>
+                    ) : (
+                      <Button
+                        onClick={() => {
+                          setSelectedExam(ex);
+                          setPin("");
+                        }}
+                        className="w-full font-bold text-xs gap-1.5 rounded-xl h-9 shadow-xs bg-[#D97706] hover:bg-[#B45309] text-white"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" /> Enter Exam PIN & Start
+                      </Button>
+                    )
                   ) : (
                     <Button
                       disabled
@@ -383,10 +451,10 @@ export const StudentExams: React.FC = () => {
             <DialogTitle className="text-lg font-bold text-slate-900">
               Enter Examination Security PIN
             </DialogTitle>
-            <p className="text-xs text-stone-500 mt-1">
+            <DialogDescription className="text-xs text-stone-500 mt-1">
               Please enter the 4 to 8-character verification PIN provided by your proctor for{" "}
               <span className="font-bold text-slate-800">"{selectedExam?.title}"</span>.
-            </p>
+            </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleJoinExam} className="space-y-4 pt-2">

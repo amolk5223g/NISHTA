@@ -13,6 +13,7 @@ class StudentProfileResponse(BaseModel):
     id: Optional[ID] = None
     usn: Optional[str] = None
     student_id_number: Optional[str] = None
+    phone_number: Optional[str] = None
     college_name: Optional[str] = None
     department: Optional[str] = None
     branch_or_major: Optional[str] = None
@@ -26,6 +27,7 @@ class StudentProfileResponse(BaseModel):
 class TeacherProfileResponse(BaseModel):
     id: Optional[ID] = None
     faculty_id: Optional[str] = None
+    phone_number: Optional[str] = None
     college_name: Optional[str] = None
     department: Optional[str] = None
     designation: Optional[str] = None
@@ -41,6 +43,7 @@ class UserRegisterRequest(BaseModel):
     role: Optional[Literal["teacher", "student"]] = "student"
     teacher_provisioning_key: Optional[str] = None
     usn: Optional[str] = None
+    phone_number: Optional[str] = None
     college_name: Optional[str] = None
     department: Optional[str] = None
     division: Optional[str] = None
@@ -59,6 +62,7 @@ class UserResponse(BaseModel):
     email: str
     full_name: str
     role: str
+    phone_number: Optional[str] = None
     is_active: bool
     face_enrolled: bool = False
     created_at: datetime
@@ -69,14 +73,41 @@ class UserResponse(BaseModel):
 
 
 class ProfileUpdateRequest(BaseModel):
-    full_name: Optional[str] = None
-    college_name: Optional[str] = None
-    department: Optional[str] = None
-    division: Optional[str] = None
-    semester: Optional[int] = None
-    usn: Optional[str] = None
-    faculty_id: Optional[str] = None
-    designation: Optional[str] = None
+    full_name: Optional[str] = Field(None, min_length=2, max_length=120)
+    phone_number: Optional[str] = Field(None, max_length=30)
+    college_name: Optional[str] = Field(None, max_length=150)
+    department: Optional[str] = Field(None, max_length=100)
+    division: Optional[str] = Field(None, max_length=20)
+    semester: Optional[int] = Field(None, ge=1, le=12)
+    usn: Optional[str] = Field(None, max_length=50)
+    faculty_id: Optional[str] = Field(None, max_length=50)
+    designation: Optional[str] = Field(None, max_length=100)
+
+
+class StudentProfileUpdateRequest(BaseModel):
+    full_name: Optional[str] = Field(None, min_length=2, max_length=120)
+    email: Optional[EmailStr] = None
+    usn: Optional[str] = Field(None, min_length=3, max_length=50)
+    phone_number: Optional[str] = Field(None, max_length=30)
+    department: Optional[str] = Field(None, max_length=100)
+    semester: Optional[int] = Field(None, ge=1, le=12)
+    division: Optional[str] = Field(None, max_length=20)
+    college_name: Optional[str] = Field(None, max_length=150)
+
+
+class TeacherProfileUpdateRequest(BaseModel):
+    full_name: Optional[str] = Field(None, min_length=2, max_length=120)
+    email: Optional[EmailStr] = None
+    faculty_id: Optional[str] = Field(None, min_length=2, max_length=50)
+    phone_number: Optional[str] = Field(None, max_length=30)
+    department: Optional[str] = Field(None, max_length=100)
+    designation: Optional[str] = Field(None, max_length=100)
+    college_name: Optional[str] = Field(None, max_length=150)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(..., min_length=1)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
 
 class TokenResponse(BaseModel):
@@ -111,11 +142,16 @@ class ClassroomResponse(BaseModel):
     subject_code: Optional[str] = None
     description: Optional[str] = None
     join_code: str
+    is_join_code_enabled: bool = True
     is_archived: bool
     created_at: datetime
     enrolled_count: Optional[int] = 0
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ClassroomJoinCodeStatusRequest(BaseModel):
+    enabled: bool
 
 
 class ClassroomJoinRequest(BaseModel):
@@ -232,6 +268,8 @@ class ExamResponse(BaseModel):
     title: str
     description: Optional[str] = None
     exam_code: str
+    is_access_code_enabled: bool = True
+    has_joined: Optional[bool] = None
     duration_minutes: int
     scheduled_start: datetime
     actual_start: Optional[datetime] = None
@@ -241,14 +279,25 @@ class ExamResponse(BaseModel):
     policy_config: Dict[str, Any]
     is_results_published: bool = False
     passing_percentage: Optional[int] = 40
+    is_archived: bool = False
+    archived_at: Optional[datetime] = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
 
 
 class ExamJoinRequest(BaseModel):
-    exam_code: str
+    exam_code: str = Field(..., min_length=4, max_length=12)
     device_id: Optional[str] = None
+
+
+class ExamJoinByCodeRequest(BaseModel):
+    exam_code: str = Field(..., min_length=4, max_length=12)
+    device_id: Optional[str] = None
+
+
+class ExamAccessCodeStatusRequest(BaseModel):
+    enabled: bool
 
 
 class ExamActionResponse(BaseModel):
@@ -288,6 +337,7 @@ QuestionType = Literal["mcq", "multiple_select", "true_false", "short_answer", "
 
 
 class ExamQuestionCreate(BaseModel):
+    title: Optional[str] = None
     question_text: str = Field(..., min_length=2)
     question_type: QuestionType = "mcq"
     options: List[str] = Field(default_factory=list)
@@ -297,6 +347,8 @@ class ExamQuestionCreate(BaseModel):
     order_num: Optional[int] = 1
     explanation: Optional[str] = None
     test_cases: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
+    input_format: Optional[str] = None
+    output_format: Optional[str] = None
     constraints: Optional[str] = None
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
@@ -305,6 +357,7 @@ class ExamQuestionCreate(BaseModel):
 
 
 class ExamQuestionUpdate(BaseModel):
+    title: Optional[str] = None
     question_text: Optional[str] = None
     question_type: Optional[QuestionType] = None
     options: Optional[List[str]] = None
@@ -314,6 +367,8 @@ class ExamQuestionUpdate(BaseModel):
     order_num: Optional[int] = None
     explanation: Optional[str] = None
     test_cases: Optional[List[Dict[str, Any]]] = None
+    input_format: Optional[str] = None
+    output_format: Optional[str] = None
     constraints: Optional[str] = None
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
@@ -324,6 +379,7 @@ class ExamQuestionUpdate(BaseModel):
 class ExamQuestionResponse(BaseModel):
     id: ID
     exam_id: ID
+    title: Optional[str] = None
     question_text: str
     question_type: str = "mcq"
     options: List[str] = Field(default_factory=list)
@@ -334,6 +390,8 @@ class ExamQuestionResponse(BaseModel):
     correct_option_index: Optional[int] = None
     correct_answers: Optional[List[Any]] = None
     test_cases: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
+    input_format: Optional[str] = None
+    output_format: Optional[str] = None
     constraints: Optional[str] = None
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
@@ -946,6 +1004,7 @@ class ClassNoteResponse(BaseModel):
     title: str
     description: Optional[str] = None
     subject: Optional[str] = None
+    topic: Optional[str] = None
     category: str
     original_filename: str
     file_size_bytes: int
@@ -965,5 +1024,6 @@ class ClassNoteUpdate(BaseModel):
     title: Optional[str] = None
     description: Optional[str] = None
     subject: Optional[str] = None
+    topic: Optional[str] = None
     category: Optional[str] = None
     is_published: Optional[bool] = None

@@ -39,10 +39,17 @@ class Settings(BaseSettings):
     # Supported Roles: strictly 'teacher' and 'student'
     VALID_ROLES: List[str] = ["teacher", "student"]
 
-    # Supabase Cloud Configuration
-    SUPABASE_URL: str = "https://ugsizlimcnxtbzkwficf.supabase.co"
+    # Supabase Cloud Configuration (strictly configured via environment variables)
+    SUPABASE_URL: str = ""
+    SUPABASE_ANON_KEY: str = ""
+    SUPABASE_PUBLISHABLE_KEY: str = ""
     SUPABASE_SECRET_KEY: Union[str, None] = None
-    SUPABASE_JWKS_URL: str = "https://ugsizlimcnxtbzkwficf.supabase.co/auth/v1/.well-known/jwks.json"
+    SUPABASE_JWT_SECRET: Union[str, None] = None
+    SUPABASE_JWKS_URL: str = ""
+
+    # Access Code Brute-Force Protection
+    ACCESS_CODE_RATE_LIMIT: int = 8
+    ACCESS_CODE_RATE_WINDOW_SEC: int = 60
 
     # Cloudinary Evidence Storage Configuration
     CLOUDINARY_CLOUD_NAME: Union[str, None] = None
@@ -56,14 +63,26 @@ class Settings(BaseSettings):
     WEBRTC_TURN_CREDENTIAL: Union[str, None] = None
 
     # CORS
-    CORS_ORIGINS: Union[List[str], str] = [
+    CORS_ORIGIN_REGEX: Union[str, None] = None
+    CORS_ORIGINS: Union[str, List[str]] = [
         "http://localhost:5173",
         "http://localhost:5174",
+        "http://localhost:5175",
+        "http://localhost:5176",
         "http://localhost:3000",
         "http://127.0.0.1:5173",
         "http://127.0.0.1:5174",
+        "http://127.0.0.1:5175",
+        "http://127.0.0.1:5176",
         "http://127.0.0.1:3000"
     ]
+
+    def effective_supabase_jwks_url(self) -> str:
+        if self.SUPABASE_JWKS_URL and self.SUPABASE_JWKS_URL.strip():
+            return self.SUPABASE_JWKS_URL.strip()
+        if self.SUPABASE_URL and self.SUPABASE_URL.strip():
+            return f"{self.SUPABASE_URL.rstrip('/')}/auth/v1/.well-known/jwks.json"
+        return ""
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod

@@ -59,6 +59,7 @@ def test_complete_exam_workflow_and_multi_student_monitoring():
     }, headers=t_headers)
     assert e_resp.status_code == 201
     exam_id = e_resp.json()["id"]
+    exam_code = e_resp.json()["exam_code"]
 
     # 4. JSON Import with Validation & Preview (Dry Run)
     questions_dataset = [
@@ -162,6 +163,13 @@ def test_complete_exam_workflow_and_multi_student_monitoring():
             "os_type": os_type,
             "agent_version": "1.0.0"
         }, headers=s_headers)
+
+        ex_join_resp = client.post(
+            f"/api/v1/exams/{exam_id}/join",
+            json={"exam_code": exam_code},
+            headers=s_headers,
+        )
+        assert ex_join_resp.status_code == 200
 
         # All 5 students stream their actual screen (including Android 14 via MediaProjection)
         # Student 5 also activates optional supplementary webcam

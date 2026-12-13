@@ -27,10 +27,12 @@ ALLOWED_EXTENSIONS = {
     ".png",
     ".jpg",
     ".jpeg",
+    ".webp",
+    ".gif",
 }
 
 # Standard and extended MIME mapping
-ALLOWED_MIME_PREFIXES = ("image/png", "image/jpeg", "text/plain")
+ALLOWED_MIME_PREFIXES = ("image/", "text/plain")
 ALLOWED_MIME_TYPES = {
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -41,6 +43,8 @@ ALLOWED_MIME_TYPES = {
     "image/png",
     "image/jpeg",
     "image/jpg",
+    "image/webp",
+    "image/gif",
     "application/octet-stream",  # Fallback for some Windows browsers for docx/pptx
 }
 

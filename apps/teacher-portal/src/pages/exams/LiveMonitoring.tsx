@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import {
   Monitor,
@@ -93,23 +93,62 @@ export const LiveMonitoring: React.FC = () => {
   const cameraVideoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
   const tileRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
-  // 1. Fetch initial overview & exam metadata
-  const fetchOverview = async () => {
+  const examInitializedRef = useRef(false);
+  const iceServersRef = useRef<RTCIceServer[]>([
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
+  ]);
+  const iceServersFetchedRef = useRef<string | null>(null);
+
+  const ensureIceServers = useCallback(async () => {
+    if (!activeExamId) return iceServersRef.current;
+    if (iceServersFetchedRef.current === activeExamId) {
+      return iceServersRef.current;
+    }
+    try {
+      const cfg = await mediaApi.getToken(activeExamId);
+      if (cfg?.ice_servers?.length) {
+        iceServersRef.current = cfg.ice_servers as RTCIceServer[];
+        iceServersFetchedRef.current = activeExamId;
+      }
+    } catch {
+      // Keep default STUN fallback if media token fetch fails transiently
+    }
+    return iceServersRef.current;
+  }, [activeExamId]);
+
+  // 1. Fetch initial overview & exam metadata (avoid redundant examsApi.get inside 8s loop)
+  const fetchOverview = useCallback(async (forceExamFetch = false) => {
     if (!activeExamId) return;
     try {
-      const [ovData, exData] = await Promise.all([
-        mediaApi.getOverview(activeExamId),
-        examsApi.get(activeExamId),
-      ]);
+      const ovData = await mediaApi.getOverview(activeExamId);
       setOverview(ovData);
-      setExam(exData);
 
-      // Calculate countdown timer
-      if (exData.actual_start && exData.status === "active") {
-        const start = new Date(exData.actual_start).getTime();
-        const durationMs = exData.duration_minutes * 60 * 1000;
-        const now = Date.now();
-        const remaining = Math.max(0, Math.floor((start + durationMs - now) / 1000));
+      let exData: ExamSession | null = null;
+      if (!examInitializedRef.current || forceExamFetch) {
+        exData = await examsApi.get(activeExamId);
+        examInitializedRef.current = true;
+        setExam(exData);
+      } else {
+        setExam((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: ovData.status as ExamSession["status"],
+                duration_minutes: ovData.duration_minutes,
+                actual_start: ovData.actual_start || prev.actual_start,
+              }
+            : prev
+        );
+      }
+
+      const activeStatus = exData?.status ?? ovData.status;
+      const startIso = exData?.actual_start ?? ovData.actual_start;
+      const durMin = exData?.duration_minutes ?? ovData.duration_minutes;
+
+      if (startIso && activeStatus === "active") {
+        const start = new Date(startIso).getTime();
+        const durationMs = durMin * 60 * 1000;
+        const remaining = Math.max(0, Math.floor((start + durationMs - Date.now()) / 1000));
         setRemainingSeconds(remaining);
       }
     } catch (err: any) {
@@ -117,31 +156,70 @@ export const LiveMonitoring: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchOverview();
-    const interval = setInterval(fetchOverview, 8000); // Polling sync fallback
-    return () => clearInterval(interval);
   }, [activeExamId]);
 
-  // Countdown timer tick
   useEffect(() => {
-    if (remainingSeconds === null || remainingSeconds <= 0 || exam?.status !== "active") return;
+    examInitializedRef.current = false;
+    fetchOverview(true);
+    const interval = setInterval(() => fetchOverview(false), 20000); // Lightweight fallback sync (WS drives live updates)
+    return () => clearInterval(interval);
+  }, [activeExamId, fetchOverview]);
+
+  const disconnectStudentPeer = useCallback((studentId: string) => {
+    if (peerConnections.current.has(studentId)) {
+      const oldPc = peerConnections.current.get(studentId);
+      if (oldPc) {
+        oldPc.onconnectionstatechange = null;
+        oldPc.onicecandidate = null;
+        oldPc.ontrack = null;
+        oldPc.close();
+      }
+      peerConnections.current.delete(studentId);
+    }
+    pendingCandidates.current.delete(studentId);
+    offerMetadata.current.delete(studentId);
+    setStudentStreams((prev) => {
+      if (!prev[studentId]) return prev;
+      const updated = { ...prev };
+      delete updated[studentId];
+      return updated;
+    });
+    setStreamHealth((prev) => {
+      if (!prev[studentId]) return prev;
+      const updated = { ...prev };
+      delete updated[studentId];
+      return updated;
+    });
+  }, []);
+
+  // Countdown timer tick (no remainingSeconds in deps -> avoids 1s interval churn)
+  useEffect(() => {
+    if (exam?.status !== "active") return;
     const timer = setInterval(() => {
-      setRemainingSeconds((prev) => (prev !== null && prev > 0 ? prev - 1 : 0));
+      setRemainingSeconds((prev) => (prev !== null && prev > 0 ? prev - 1 : prev));
     }, 1000);
     return () => clearInterval(timer);
-  }, [remainingSeconds, exam?.status]);
+  }, [exam?.status]);
 
-  // Cleanup peer connections on unmount
+  // Release all WebRTC PeerConnections cleanly helper
+  const closeAllPeerConnections = useCallback(() => {
+    peerConnections.current.forEach((pc) => {
+      pc.onconnectionstatechange = null;
+      pc.onicecandidate = null;
+      pc.ontrack = null;
+      pc.close();
+    });
+    peerConnections.current.clear();
+    setStudentStreams({});
+    setStreamHealth({});
+  }, []);
+
+  // Cleanup peer connections on unmount / exam switch
   useEffect(() => {
     return () => {
-      peerConnections.current.forEach((pc) => pc.close());
-      peerConnections.current.clear();
-      setStudentStreams({});
+      closeAllPeerConnections();
     };
-  }, [activeExamId]);
+  }, [activeExamId, closeAllPeerConnections]);
 
   // Attach MediaStreams to video elements (Screen is strictly primary)
   useEffect(() => {
@@ -181,14 +259,44 @@ export const LiveMonitoring: React.FC = () => {
           offerMetadata.current.set(studentId, msg);
 
           if (peerConnections.current.has(studentId)) {
-            peerConnections.current.get(studentId)?.close();
+            const oldPc = peerConnections.current.get(studentId);
+            if (oldPc) {
+              oldPc.onconnectionstatechange = null;
+              oldPc.onicecandidate = null;
+              oldPc.ontrack = null;
+              oldPc.close();
+            }
           }
 
-          const pc = new RTCPeerConnection({
-            iceServers: [
-              { urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] },
-            ],
+          // Clear tracks omitted from renegotiated offer (e.g. student stopped screen while keeping camera)
+          const expectsCamera =
+            streamType === "both" || streamType === "camera" || Boolean(msg.camera_track_id);
+          const expectsScreen =
+            streamType === "both" || streamType === "screen" || Boolean(msg.screen_track_id);
+          setStudentStreams((prev) => {
+            const existing = prev[studentId];
+            if (!existing) return prev;
+            const nextCam = expectsCamera ? existing.camera : undefined;
+            const nextScreen = expectsScreen ? existing.screen : undefined;
+            if (!nextCam && !nextScreen) {
+              const updated = { ...prev };
+              delete updated[studentId];
+              return updated;
+            }
+            return {
+              ...prev,
+              [studentId]: {
+                ...existing,
+                camera: nextCam,
+                screen: nextScreen,
+                activeMode: nextCam && nextScreen ? "pip" : nextScreen ? "screen" : "camera",
+              },
+            };
           });
+
+          const iceServers = await ensureIceServers();
+          const pc = new RTCPeerConnection({ iceServers });
+          let iceRestartAttempted = false;
           peerConnections.current.set(studentId, pc);
 
           pc.onicecandidate = (event) => {
@@ -269,6 +377,15 @@ export const LiveMonitoring: React.FC = () => {
           };
 
           pc.onconnectionstatechange = () => {
+            if (pc.connectionState === "failed" && !iceRestartAttempted) {
+              iceRestartAttempted = true;
+              try {
+                pc.restartIce?.();
+                return;
+              } catch {
+                // fall through to cleanup
+              }
+            }
             if (
               pc.connectionState === "disconnected" ||
               pc.connectionState === "failed" ||
@@ -328,32 +445,97 @@ export const LiveMonitoring: React.FC = () => {
           list.push(msg.candidate);
           pendingCandidates.current.set(studentId, list);
         }
-      } else if (msg.type === "screen_share_stopped") {
+      } else if (msg.type === "screen_share_stopped" || msg.type === "camera_stream_stopped") {
         const studentId = msg.student_id || msg.sender_id;
-        if (studentId && peerConnections.current.has(studentId)) {
-          peerConnections.current.get(studentId)?.close();
-          peerConnections.current.delete(studentId);
+        const stoppedKind =
+          msg.type === "camera_stream_stopped" || msg.stream_type === "camera"
+            ? "camera"
+            : msg.stream_type === "screen"
+            ? "screen"
+            : "all";
+
+        if (stoppedKind === "all") {
+          if (studentId && peerConnections.current.has(studentId)) {
+            const oldPc = peerConnections.current.get(studentId);
+            if (oldPc) {
+              oldPc.onconnectionstatechange = null;
+              oldPc.ontrack = null;
+              oldPc.close();
+            }
+            peerConnections.current.delete(studentId);
+          }
+          setStudentStreams((prev) => {
+            const updated = { ...prev };
+            delete updated[studentId];
+            return updated;
+          });
+          setStreamHealth((prev) => {
+            const updated = { ...prev };
+            delete updated[studentId];
+            return updated;
+          });
+        } else {
+          setStudentStreams((prev) => {
+            const existing = prev[studentId];
+            if (!existing) return prev;
+            const nextCam = stoppedKind === "camera" ? undefined : existing.camera;
+            const nextScreen = stoppedKind === "screen" ? undefined : existing.screen;
+            if (!nextCam && !nextScreen) {
+              const updated = { ...prev };
+              delete updated[studentId];
+              return updated;
+            }
+            return {
+              ...prev,
+              [studentId]: {
+                ...existing,
+                camera: nextCam,
+                screen: nextScreen,
+                activeMode: nextCam && nextScreen ? "pip" : nextScreen ? "screen" : "camera",
+              },
+            };
+          });
+          setStreamHealth((prev) => {
+            const existing = prev[studentId] || {};
+            return {
+              ...prev,
+              [studentId]: {
+                ...existing,
+                ...(stoppedKind === "camera" ? { cameraPlaying: false } : { screenPlaying: false }),
+              },
+            };
+          });
         }
-        setStudentStreams((prev) => {
-          const updated = { ...prev };
-          delete updated[studentId];
-          return updated;
-        });
-        setStreamHealth((prev) => {
-          const updated = { ...prev };
-          delete updated[studentId];
-          return updated;
-        });
+      } else if (msg.type === "exam_deleted") {
+        closeAllPeerConnections();
+        toast.info(msg.message || "Examination has been removed.");
+        navigate("/exams", { replace: true });
+      } else if (msg.type === "exam_state_changed") {
+        if (msg.status === "ended" || msg.status === "concluded") {
+          closeAllPeerConnections();
+        }
+        fetchOverview(true);
       } else if (msg.type === "student_stream_state") {
+        const nextCam = Boolean(msg.is_camera_streaming ?? msg.is_camera_on);
+        const nextScreen = Boolean(msg.is_sharing_screen);
+        const isDisconnected = msg.connection_status === "disconnected" || (!nextCam && !nextScreen && msg.connection_status === "idle");
+        if (msg.connection_status === "disconnected") {
+          disconnectStudentPeer(msg.student_id);
+        }
         setOverview((prev) => {
           if (!prev) return prev;
           const updated = prev.students.map((st) => {
             if (st.student_id === msg.student_id) {
+              const nextCamStatus =
+                msg.camera_status || (nextCam ? "enabled" : st.camera_status || "disabled");
               return {
                 ...st,
-                is_sharing_screen: msg.is_sharing_screen,
-                is_camera_streaming: msg.is_camera_streaming ?? st.is_camera_streaming,
-                share_status: (msg.is_sharing_screen ? "sharing" : "stopped") as "sharing" | "stopped",
+                connection_status: msg.connection_status || "connected",
+                is_sharing_screen: nextScreen,
+                is_camera_on: Boolean(msg.is_camera_on ?? nextCam),
+                is_camera_streaming: nextCam,
+                camera_status: nextCamStatus,
+                share_status: (nextScreen ? "sharing" : nextCam ? "camera_active" : "stopped") as string,
               };
             }
             return st;
@@ -362,8 +544,10 @@ export const LiveMonitoring: React.FC = () => {
           return { ...prev, students: updated, active_streamers: streamers };
         });
 
-        if (msg.is_sharing_screen || msg.is_camera_streaming) {
-          toast.success(`${msg.student_name} approved and started live streaming`);
+        if (isDisconnected) {
+          toast.info(`${msg.student_name} disconnected live media streams`);
+        } else if (nextScreen || nextCam) {
+          toast.success(`${msg.student_name} live media active`);
         } else {
           toast.info(`${msg.student_name} stopped live stream`);
         }
@@ -378,6 +562,9 @@ export const LiveMonitoring: React.FC = () => {
         });
         fetchOverview();
       } else if (msg.type === "student_submission") {
+        if (msg.student_id) {
+          disconnectStudentPeer(msg.student_id);
+        }
         toast.info(`Candidate submission received: ${msg.student_name}`);
         fetchOverview();
       } else if (msg.type === "tab_switch_alert") {
@@ -504,9 +691,10 @@ export const LiveMonitoring: React.FC = () => {
     if (!activeExamId) return;
     try {
       await examsApi.end(activeExamId);
+      closeAllPeerConnections();
       toast.info("Examination finalized and closed");
       setShowEndExamConfirm(false);
-      fetchOverview();
+      fetchOverview(true);
     } catch (err: any) {
       toast.error(err?.message || "Failed to end exam");
     }
@@ -886,8 +1074,35 @@ export const LiveMonitoring: React.FC = () => {
                     />
                     <div className="min-w-0">
                       <div className="font-bold text-xs truncate text-slate-900">{student.student_name}</div>
-                      <div className="text-[10px] text-stone-400 truncate font-mono">
-                        Roll: {student.roll_number}
+                      <div className="text-[10px] text-stone-500 truncate font-mono flex items-center gap-1.5">
+                        <span>USN: {student.usn || student.roll_number || "N/A"}</span>
+                        <span>•</span>
+                        <span
+                          className={
+                            bundle?.camera || student.camera_status === "enabled" || student.is_camera_streaming
+                              ? "text-emerald-600 font-semibold"
+                              : student.camera_status === "unavailable"
+                              ? "text-rose-600 font-semibold"
+                              : "text-stone-400"
+                          }
+                        >
+                          Cam:{" "}
+                          {bundle?.camera || student.camera_status === "enabled" || student.is_camera_streaming
+                            ? "Live"
+                            : student.camera_status === "unavailable"
+                            ? "Unavailable"
+                            : "Disabled"}
+                        </span>
+                        <span>•</span>
+                        <span
+                          className={
+                            bundle?.screen || student.is_sharing_screen
+                              ? "text-emerald-600 font-semibold"
+                              : "text-stone-400"
+                          }
+                        >
+                          Screen: {bundle?.screen || student.is_sharing_screen ? "Live" : "Off"}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1014,9 +1229,9 @@ export const LiveMonitoring: React.FC = () => {
                             </span>
                           </div>
                         ) : (
-                          <div className="px-2 py-0.5 rounded bg-amber-500/95 text-white text-[10px] font-bold tracking-wider uppercase flex items-center gap-1 shadow-sm">
+                          <div className="px-2 py-0.5 rounded bg-emerald-600/95 text-white text-[10px] font-bold tracking-wider uppercase flex items-center gap-1 shadow-sm">
                             <Camera className="w-3 h-3" />
-                            <span>Webcam Only (Screen Required)</span>
+                            <span>Live Webcam</span>
                           </div>
                         )}
 
@@ -1449,17 +1664,17 @@ export const LiveMonitoring: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-card border border-border rounded-2xl w-full max-w-sm shadow-2xl p-6 space-y-4 animate-in fade-in zoom-in-95">
             <h3 className="font-bold text-base text-rose-500 flex items-center gap-2">
-              <StopCircle className="w-5 h-5" /> Finalize & End Examination?
+              <StopCircle className="w-5 h-5" /> Stop &amp; Finalize Examination?
             </h3>
             <p className="text-xs text-muted-foreground">
-              This will close all student submissions, finalize scoring, and shut down the WebRTC streaming room. This action cannot be reversed.
+              This immediately stops all active student exam sessions, saves finalized responses, closes countdown timers, and terminates webcam/screen WebRTC feeds.
             </p>
             <div className="flex justify-end gap-2 pt-2 border-t border-border">
               <Button size="sm" variant="ghost" onClick={() => setShowEndExamConfirm(false)}>
                 Cancel
               </Button>
               <Button size="sm" variant="destructive" onClick={handleEndExam}>
-                Yes, End Examination
+                Yes, Stop Examination
               </Button>
             </div>
           </div>

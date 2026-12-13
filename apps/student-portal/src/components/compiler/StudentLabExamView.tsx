@@ -7,6 +7,7 @@ import {
   type StudentAnswer,
   type ExamSubmission,
   type EvaluateCodeResult,
+  type SubmissionReviewResponse,
   type TestCase,
 } from "@satark/shared-api";
 import {
@@ -43,11 +44,16 @@ import {
   Minimize2,
   Radio,
   Video,
+  VideoOff,
+  Camera,
   UserCheck,
   RefreshCw,
   HelpCircle,
   Layers,
   Monitor,
+  KeyRound,
+  Download,
+  FileText,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -66,6 +72,13 @@ interface StudentLabExamViewProps {
   examId: string;
   onExit: () => void;
 }
+
+const parseUtcDateMs = (iso?: string | null): number | null => {
+  if (!iso) return null;
+  const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : `${iso}Z`;
+  const ts = Date.parse(normalized);
+  return Number.isNaN(ts) ? null : ts;
+};
 
 const SUPPORTED_LANGUAGES: { id: SupportedLanguage; label: string; ext: string }[] = [
   { id: "python", label: "Python 3", ext: ".py" },
@@ -137,12 +150,25 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [resultModalOpen, setResultModalOpen] = useState(false);
   const [submittedData, setSubmittedData] = useState<ExamSubmission | null>(null);
+  const [requiresAccessCode, setRequiresAccessCode] = useState(false);
+  const [accessCodeInput, setAccessCodeInput] = useState("");
+  const [verifyingAccessCode, setVerifyingAccessCode] = useState(false);
+  const [teacherEndedExam, setTeacherEndedExam] = useState(false);
+  const [submissionReview, setSubmissionReview] = useState<SubmissionReviewResponse | null>(null);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
 
-  // WebRTC Live Screen Sharing (Star Topology)
+  // WebRTC Live Screen & Camera Sharing (Star Topology)
+  // Disconnect exam-scoped WebSocket immediately once submitted or terminated; StudentLayout continues global events.
   const { send, lastMessage } = useRealtimeSocket({
     channel: "student",
+    enabled: !submission && !teacherEndedExam,
     onMessage: (msg) => {
-      if (msg.type === "exam_unlocked") {
+      if (msg.type === "exam_deleted" && msg.exam_id === examId) {
+        cleanupStreamsRef.current();
+        onExitRef.current();
+      } else if (msg.type === "exam_results_published" && msg.exam_id === examId) {
+        loadExamWorkspace();
+      } else if (msg.type === "exam_unlocked") {
         setIsExamLocked(false);
         setTabSwitchCount(0);
         setUnlockRequestSent(false);
@@ -153,6 +179,17 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
           msg.message || "Permission granted by instructor! You may now resume your Lab Exam.",
           { duration: 8000 }
         );
+      } else if (msg.type === "exam_state_changed" && msg.exam_id === examId) {
+        if (msg.status === "ended" || msg.status === "concluded") {
+          cleanupStreamsRef.current();
+          setTimeLeftSeconds(0);
+          setSubmitDialogOpen(false);
+          setTeacherEndedExam(true);
+          toast.warning("The teacher has ended this examination. Your examination session has been closed.");
+          loadExamWorkspace();
+        } else {
+          loadExamWorkspace();
+        }
       }
     },
   });
@@ -161,18 +198,24 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     incomingRequest,
     isSharing,
     isCameraActive,
+    cameraStatus,
+    cameraError,
+    screenError,
+    cameraPreviewStream,
+    isMobile,
     startScreenShare,
     acceptScreenShare,
     rejectScreenShare,
     stopScreenShare,
     startCameraStream,
     stopCameraShare,
-    isMobile,
+    cleanupStreams,
   } = useWebRTCStream({
     role: "student",
     sendMessage: send,
     lastMessage,
     examId,
+    teacherId: exam?.teacher_id,
   });
 
   const currentQuestion = questions[currentIdx] || null;
@@ -184,35 +227,100 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     : "python";
   const currentCode = currentQuestion ? codes[currentQuestion.id] ?? "" : "";
 
-  // Keep latest onExit in ref so parent renders never re-trigger loadExamWorkspace
+  // Stable refs eliminate CodeMirror keystroke / timer / WebRTC listener churn
   const onExitRef = useRef(onExit);
-  useEffect(() => {
-    onExitRef.current = onExit;
-  }, [onExit]);
+  onExitRef.current = onExit;
+  const cleanupStreamsRef = useRef(cleanupStreams);
+  cleanupStreamsRef.current = cleanupStreams;
+  const codesRef = useRef(codes);
+  codesRef.current = codes;
+  const languagesRef = useRef(languages);
+  languagesRef.current = languages;
+  const currentQuestionRef = useRef(currentQuestion);
+  currentQuestionRef.current = currentQuestion;
+  const currentIdxRef = useRef(currentIdx);
+  currentIdxRef.current = currentIdx;
+  const sendRef = useRef(send);
+  sendRef.current = send;
 
-  const [screenShareSkipped, setScreenShareSkipped] = useState(false);
+  const [proctoringEntered, setProctoringEntered] = useState(false);
+  const hasRequestedMediaRef = useRef(false);
+
+  // Request webcam permission cleanly when entering active Lab Exam (never blocks if unavailable)
+  useEffect(() => {
+    if (
+      exam &&
+      !requiresAccessCode &&
+      exam.status === "active" &&
+      !submission &&
+      !isExamLocked &&
+      !hasRequestedMediaRef.current
+    ) {
+      hasRequestedMediaRef.current = true;
+      startCameraStream(exam.teacher_id, exam.id);
+    }
+  }, [exam, requiresAccessCode, submission, isExamLocked, startCameraStream]);
 
   // 1. Load Exam Data, Questions, Existing Answers & Submissions
   const loadExamWorkspace = useCallback(async () => {
     if (!examId) return;
     try {
       setLoading(true);
-      const [exmData, qData, ansData, subData] = await Promise.all([
+      const [exmData, subData] = await Promise.all([
         examsApi.get(examId),
+        examsApi.getSubmissions(examId).catch(() => []),
+      ]);
+
+      if (exmData.has_joined === false && (!subData || subData.length === 0)) {
+        setExam(exmData);
+        setRequiresAccessCode(true);
+        return;
+      }
+
+      setRequiresAccessCode(false);
+
+      if (
+        exmData.status === "ended" &&
+        !exmData.is_results_published &&
+        (!subData || subData.length === 0 || subData[0]?.status === "terminated")
+      ) {
+        setExam(exmData);
+        if (subData && subData.length > 0) {
+          setSubmission(subData[0]);
+          setSubmittedData(subData[0]);
+        }
+        setTimeLeftSeconds(0);
+        setTeacherEndedExam(true);
+        cleanupStreamsRef.current();
+        return;
+      }
+
+      if (subData && subData.length > 0) {
+        setExam(exmData);
+        setSubmission(subData[0]);
+        setSubmittedData(subData[0]);
+        cleanupStreamsRef.current();
+        if (exmData.is_results_published) {
+          const rev = await examsApi.getSubmissionReview(examId, subData[0].id).catch(() => null);
+          if (rev) setSubmissionReview(rev);
+        }
+        return;
+      }
+
+      const [qData, ansData] = await Promise.all([
         examsApi.getQuestions(examId).catch(() => []),
         examsApi.getAnswers(examId).catch(() => []),
-        examsApi.getSubmissions(examId).catch(() => []),
       ]);
 
       setExam(exmData);
       setQuestions(qData);
 
-      // Compute initial timer remaining
-      if (exmData.actual_start && exmData.status === "active") {
-        const start = new Date(exmData.actual_start).getTime();
+      // Compute initial timer remaining safely in UTC
+      const startMs = parseUtcDateMs(exmData.actual_start);
+      if (startMs !== null && exmData.status === "active") {
         const durationMs = exmData.duration_minutes * 60 * 1000;
         const now = Date.now();
-        const rem = Math.max(0, Math.floor((start + durationMs - now) / 1000));
+        const rem = Math.max(1, Math.floor((startMs + durationMs - now) / 1000));
         setTimeLeftSeconds(rem);
       } else {
         setTimeLeftSeconds(exmData.duration_minutes * 60);
@@ -268,28 +376,56 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     loadExamWorkspace();
   }, [loadExamWorkspace]);
 
-  // 2. Countdown Timer (ticks when exam active, not locked, not submitted)
+  // Listen to StudentLayout persistent WS events for results published / teacher end / exam deletion
   useEffect(() => {
-    if (!exam || exam.status !== "active" || submission || isExamLocked || timeLeftSeconds <= 0) {
+    const handleGlobalStudentWs = (ev: Event) => {
+      const msg = (ev as CustomEvent).detail;
+      if (!msg?.type || (msg.exam_id && msg.exam_id !== examId)) return;
+      if (msg.type === "exam_results_published") {
+        loadExamWorkspace();
+      } else if (msg.type === "exam_deleted") {
+        cleanupStreamsRef.current();
+        onExitRef.current();
+      } else if (msg.type === "exam_state_changed" && (msg.status === "ended" || msg.status === "concluded")) {
+        cleanupStreamsRef.current();
+        setTimeLeftSeconds(0);
+        setSubmitDialogOpen(false);
+        setTeacherEndedExam(true);
+        loadExamWorkspace();
+      }
+    };
+    window.addEventListener("satark-student-ws", handleGlobalStudentWs);
+    return () => window.removeEventListener("satark-student-ws", handleGlobalStudentWs);
+  }, [examId, loadExamWorkspace]);
+
+  // 2. Countdown Timer (uses ref so interval is NOT torn down every second)
+  const handleSubmitExamRef = useRef<(isAuto?: boolean) => Promise<void>>(async () => {});
+
+  const isExamActive = exam?.status === "active" && !requiresAccessCode;
+  const hasSubmitted = Boolean(submission);
+
+  useEffect(() => {
+    if (!isExamActive || hasSubmitted || isExamLocked) {
       return;
     }
     const timer = setInterval(() => {
       setTimeLeftSeconds((prev) => {
+        if (prev <= 0) return 0;
         if (prev <= 1) {
           clearInterval(timer);
           toast.warning("Lab Exam duration expired! Submitting assessment automatically.");
-          handleSubmitExam(true);
+          handleSubmitExamRef.current(true);
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [exam, submission, isExamLocked, timeLeftSeconds]);
+  }, [isExamActive, hasSubmitted, isExamLocked]);
 
-  // 3. Tab-Switch Detection Anti-Cheating System (Exact 3-Warning Rule)
+  // 3. Tab-Switch Detection Anti-Cheating System (refs eliminate keystroke listener churn)
   useEffect(() => {
-    if (!examId || !exam || exam.status !== "active" || submission || isExamLocked) {
+    if (!examId || !isExamActive || hasSubmitted || isExamLocked) {
       return;
     }
 
@@ -301,7 +437,10 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
           lastTabSwitchTime.current = now;
           setTabSwitchCount((prev) => {
             const nextCount = prev + 1;
-            const eventId = "tab_evt_" + Math.random().toString(36).substring(2, 10) + "_" + now;
+            const eventId =
+              typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                ? crypto.randomUUID()
+                : "tab_evt_" + Math.random().toString(36).substring(2, 10) + "_" + now;
 
             if (nextCount === 1) {
               playAlertBeep(false);
@@ -313,12 +452,12 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
                 details: {
                   reason: "visibility_hidden",
                   tab_switch_number: 1,
-                  question_viewed: currentIdx + 1,
+                  question_viewed: currentIdxRef.current + 1,
                   is_locked: false,
                 },
               }).catch(() => {});
 
-              send({
+              sendRef.current({
                 type: "tab_switch_alert",
                 exam_id: examId,
                 tab_switch_number: 1,
@@ -334,12 +473,12 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
                 details: {
                   reason: "visibility_hidden",
                   tab_switch_number: 2,
-                  question_viewed: currentIdx + 1,
+                  question_viewed: currentIdxRef.current + 1,
                   is_locked: false,
                 },
               }).catch(() => {});
 
-              send({
+              sendRef.current({
                 type: "tab_switch_alert",
                 exam_id: examId,
                 tab_switch_number: 2,
@@ -353,11 +492,12 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
               setLockReason("Maximum allowed tab switches exceeded (3/3). Exam session terminated and locked.");
 
               // Persist current code immediately
-              if (currentQuestion) {
-                const codeToSave = codes[currentQuestion.id] || "";
-                const langToSave = languages[currentQuestion.id] || "python";
+              const curQ = currentQuestionRef.current;
+              if (curQ) {
+                const codeToSave = codesRef.current[curQ.id] || "";
+                const langToSave = languagesRef.current[curQ.id] || "python";
                 examsApi.saveAnswer(examId, {
-                  question_id: currentQuestion.id,
+                  question_id: curQ.id,
                   code: codeToSave,
                   language: langToSave,
                 }).catch(() => {});
@@ -369,12 +509,12 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
                 details: {
                   reason: "visibility_hidden",
                   tab_switch_number: nextCount,
-                  question_viewed: currentIdx + 1,
+                  question_viewed: currentIdxRef.current + 1,
                   is_locked: true,
                 },
               }).catch(() => {});
 
-              send({
+              sendRef.current({
                 type: "student_locked",
                 exam_id: examId,
                 reason: "tab_switch_limit_exceeded",
@@ -392,7 +532,7 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [examId, exam, submission, currentIdx, isExamLocked, currentQuestion, codes, languages, send]);
+  }, [examId, isExamActive, hasSubmitted, isExamLocked]);
 
   // 4. Request Re-Admission from Teacher
   const handleRequestUnlock = async () => {
@@ -557,10 +697,11 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
         answers: payloadAnswers,
       });
 
+      cleanupStreams();
       setSubmission(subRes);
       setSubmittedData(subRes);
       setSubmitDialogOpen(false);
-      setResultModalOpen(true);
+      setResultModalOpen(false);
 
       if (isAuto) {
         toast.warning("Lab Exam auto-submitted due to time limit expiration.");
@@ -573,6 +714,25 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
       setIsSubmitting(false);
     }
   };
+  handleSubmitExamRef.current = handleSubmitExam;
+
+  const handleDownloadPdf = async () => {
+    const activeSub = submittedData || submission;
+    if (!examId || !activeSub) return;
+    setIsDownloadingPdf(true);
+    try {
+      await examsApi.downloadPdf(
+        examId,
+        activeSub.id,
+        `SATARK_Lab_Result_${exam?.exam_code || examId}.pdf`
+      );
+      toast.success("Official Scorecard PDF downloaded");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to download PDF");
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
 
   // 9. Format timer MM:SS
   const formatTimer = (sec: number) => {
@@ -581,13 +741,20 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     return `${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
   };
 
-  // 10. Pre-Exam Screen Share Authorization Gate
-  const handleAuthorizeScreenShare = async () => {
+  const handleVerifyLabAccessCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!examId || !accessCodeInput.trim()) return;
+    setVerifyingAccessCode(true);
     try {
-      await startScreenShare();
-      toast.success("Live screen streaming authorized and active.");
+      await examsApi.join(examId, accessCodeInput.trim().toUpperCase());
+      toast.success("Lab exam PIN verified!");
+      setAccessCodeInput("");
+      setRequiresAccessCode(false);
+      await loadExamWorkspace();
     } catch (err: any) {
-      toast.error(err.message || "Screen capture permission is required for supervision.");
+      toast.error(err?.message || "Invalid or disabled exam access code.");
+    } finally {
+      setVerifyingAccessCode(false);
     }
   };
 
@@ -600,59 +767,356 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     );
   }
 
-  // Pre-Exam Screen Share Gate: Only when exam policy explicitly mandates screen_share
+  if (requiresAccessCode && exam) {
+    return (
+      <div className="max-w-md mx-auto my-12 p-6 md:p-8 rounded-3xl bg-white border border-stone-200 shadow-xl space-y-5 text-center">
+        <div className="w-14 h-14 rounded-2xl bg-[#FFF2E5] text-[#D97706] flex items-center justify-center mx-auto">
+          <KeyRound className="w-7 h-7" />
+        </div>
+        <div className="space-y-1">
+          <Badge variant="outline" className="text-[10px] font-bold bg-[#FFF2E5] text-[#D97706] border-amber-200">
+            Lab Exam Verification Required
+          </Badge>
+          <h2 className="text-xl font-extrabold text-slate-900">{exam.title}</h2>
+          <p className="text-xs text-stone-500">
+            Enter the teacher-provided access code to unlock coding problems and proctoring controls.
+          </p>
+        </div>
+        <form onSubmit={handleVerifyLabAccessCode} className="space-y-4">
+          <Input
+            placeholder="ENTER LAB EXAM PIN"
+            value={accessCodeInput}
+            onChange={(e) => setAccessCodeInput(e.target.value.toUpperCase())}
+            className="text-center font-mono text-lg font-bold tracking-widest uppercase h-11 rounded-xl"
+            maxLength={12}
+            required
+            autoFocus
+          />
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => onExitRef.current()}
+              className="flex-1 rounded-xl text-xs"
+            >
+              Back
+            </Button>
+            <Button
+              type="submit"
+              disabled={verifyingAccessCode || !accessCodeInput.trim()}
+              className="flex-1 rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white font-bold text-xs"
+            >
+              {verifyingAccessCode ? <Loader2 className="w-4 h-4 animate-spin" /> : "Verify & Unlock"}
+            </Button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  if (
+    (teacherEndedExam || (exam?.status === "ended" && (!submission || submission.status === "terminated"))) &&
+    !exam?.is_results_published
+  ) {
+    return (
+      <div className="max-w-lg mx-auto my-12 p-8 rounded-3xl bg-white border border-rose-200 border-t-4 border-t-rose-500 shadow-xl text-center space-y-5">
+        <div className="w-16 h-16 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center mx-auto">
+          <ShieldAlert className="w-8 h-8" />
+        </div>
+        <Badge variant="outline" className="text-[10px] font-bold uppercase bg-rose-50 text-rose-700 border-rose-200">
+          Examination Closed
+        </Badge>
+        <h2 className="text-xl font-extrabold text-slate-900">{exam?.title || "Lab Examination"}</h2>
+        <p className="text-sm text-stone-600 leading-relaxed">
+          The teacher has ended this examination. Your examination session has been closed.
+        </p>
+        <p className="text-xs text-stone-400">
+          Webcam, screen sharing, countdown timer, and coding workspace have been closed automatically.
+        </p>
+        <Button
+          onClick={() => {
+            cleanupStreams();
+            navigate("/exams", { replace: true });
+          }}
+          className="w-full rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs h-10"
+        >
+          Return to Examinations
+        </Button>
+      </div>
+    );
+  }
+
+  if (submission) {
+    const activeSub = submittedData || submission;
+    const resultsPublished = Boolean(exam?.is_results_published);
+    return (
+      <div className="max-w-4xl mx-auto my-8 space-y-6 px-4">
+        <div
+          className={`rounded-3xl bg-white border border-stone-200 shadow-xl p-8 border-t-4 ${
+            resultsPublished ? "border-t-emerald-500" : "border-t-amber-500"
+          } text-center space-y-4`}
+        >
+          <div
+            className={`w-16 h-16 rounded-2xl border flex items-center justify-center mx-auto ${
+              resultsPublished
+                ? "bg-emerald-50 text-emerald-600 border-emerald-200"
+                : "bg-amber-50 text-amber-600 border-amber-200"
+            }`}
+          >
+            {resultsPublished ? <CheckCircle2 className="w-9 h-9" /> : <Clock className="w-9 h-9" />}
+          </div>
+          <Badge
+            variant="outline"
+            className={`text-[11px] font-bold px-3 py-0.5 ${
+              resultsPublished
+                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                : "bg-amber-50 text-amber-800 border-amber-200"
+            }`}
+          >
+            {resultsPublished ? "Results Published" : "Submitted – Results Pending"}
+          </Badge>
+          <h2 className="text-2xl font-extrabold text-slate-900">
+            {resultsPublished ? "Lab Examination Results Published" : "Lab Examination Submitted"}
+          </h2>
+          <p className="text-sm text-stone-600 max-w-md mx-auto leading-relaxed">
+            {resultsPublished
+              ? "Your instructor has finalized and published your programming assessment results."
+              : "Your examination has been submitted successfully. Please wait while your teacher evaluates and publishes the results."}
+          </p>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 max-w-2xl mx-auto p-4 rounded-2xl bg-[#FAF9F6] border border-stone-200 text-left text-xs">
+            <div>
+              <span className="text-stone-400 block">Examination</span>
+              <span className="font-bold text-slate-900">{exam?.title || "Lab Exam"}</span>
+            </div>
+            <div>
+              <span className="text-stone-400 block">Status</span>
+              <Badge
+                variant="outline"
+                className={`text-[10px] font-bold mt-0.5 ${
+                  resultsPublished
+                    ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+                    : "text-amber-800 bg-amber-50 border-amber-200"
+                }`}
+              >
+                {resultsPublished ? "Evaluated" : "Submitted – Results Pending"}
+              </Badge>
+            </div>
+            <div>
+              <span className="text-stone-400 block">{resultsPublished ? "Final Score" : "Marks"}</span>
+              <span className="font-bold text-slate-900">
+                {resultsPublished
+                  ? `${submissionReview?.score ?? activeSub.score ?? 0} / ${submissionReview?.total_marks ?? activeSub.total_marks ?? 0} (${submissionReview?.percentage ?? activeSub.percentage ?? 0}%)`
+                  : "Awaiting Publication"}
+              </span>
+            </div>
+            <div>
+              <span className="text-stone-400 block">Submitted At</span>
+              <span className="font-semibold text-slate-900">
+                {new Date(activeSub.submitted_at).toLocaleTimeString()}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            {resultsPublished && (
+              <Button
+                onClick={handleDownloadPdf}
+                disabled={isDownloadingPdf}
+                className="rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white font-bold text-xs gap-2"
+              >
+                {isDownloadingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                Download Certified PDF Scorecard
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              onClick={() => {
+                cleanupStreams();
+                navigate("/exams", { replace: true });
+              }}
+              className="rounded-xl text-xs font-bold"
+            >
+              Return to Examinations
+            </Button>
+          </div>
+        </div>
+
+        {resultsPublished && submissionReview && submissionReview.questions.length > 0 && (
+          <div className="rounded-3xl bg-white border border-stone-200 shadow-sm p-6 space-y-4">
+            <h3 className="text-base font-extrabold flex items-center gap-2 text-slate-900">
+              <FileText className="w-4 h-4 text-[#D97706]" />
+              Graded Problem Breakdown
+            </h3>
+            {submissionReview.questions.map((qr, i) => (
+              <div key={qr.question_id} className="p-4 rounded-2xl border border-stone-200 bg-[#FAF9F6] space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-sm font-bold text-slate-900">
+                    Problem {i + 1}. {qr.question_text}
+                  </p>
+                  <Badge
+                    variant="outline"
+                    className={
+                      qr.is_correct
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-200 shrink-0"
+                        : "bg-rose-50 text-rose-700 border-rose-200 shrink-0"
+                    }
+                  >
+                    {qr.is_correct ? <CheckCircle2 className="w-3 h-3 mr-1" /> : <XCircle className="w-3 h-3 mr-1" />}
+                    {qr.marks_awarded} / {qr.marks} Marks
+                  </Badge>
+                </div>
+                {qr.feedback && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                    <strong>Instructor Feedback:</strong> {qr.feedback}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // Pre-Exam Camera & Screen Share Setup Gate (never blocks entry when camera is unavailable)
   const requiresScreenShare = Boolean(
     exam?.policy_config?.screen_share === true || exam?.policy_config?.require_screen_share === true
   );
-  if (exam?.status === "active" && !submission && requiresScreenShare && !isSharing && !screenShareSkipped) {
+  if (exam?.status === "active" && !submission && !proctoringEntered) {
     return (
-      <div className="max-w-xl mx-auto my-12 p-6 rounded-3xl bg-white border border-stone-200 shadow-xl space-y-6 animate-in fade-in zoom-in-95">
+      <div className="max-w-2xl mx-auto my-8 p-6 rounded-3xl bg-white border border-stone-200 shadow-xl space-y-6 animate-in fade-in zoom-in-95">
         <div className="text-center space-y-2">
           <div className="w-14 h-14 rounded-2xl bg-[#FFF2E5] text-[#D97706] flex items-center justify-center mx-auto shadow-inner">
-            <Monitor className="w-7 h-7" />
+            <Camera className="w-7 h-7" />
           </div>
           <Badge variant="outline" className="bg-cyan-50 text-cyan-700 border-cyan-200 font-bold text-[10px]">
-            💻 Dedicated Lab Exam Environment
+            Lab Exam Live Proctoring Setup
           </Badge>
           <h2 className="text-xl font-black text-slate-900">{exam.title}</h2>
           <p className="text-xs text-stone-500 max-w-md mx-auto">
-            Supervised Coding Assessment: Your screen stream is monitored in real-time by the instructor.
-            Grant screen share permission to enter the compiler.
+            Before entering the compiler, grant webcam permission and optionally share your screen with your instructor. If camera permission is denied or unavailable, you can still take the assessment.
           </p>
         </div>
 
-        <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 text-xs text-amber-900 space-y-2">
-          <div className="flex items-center gap-2 font-bold text-amber-800">
-            <ShieldAlert className="w-4 h-4 text-[#D97706]" />
-            Anti-Cheating Supervision Policy
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div className="p-4 rounded-2xl border border-stone-200 bg-[#FAF9F6] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                {isCameraActive ? <Camera className="w-4 h-4 text-emerald-600" /> : <VideoOff className="w-4 h-4 text-stone-400" />}
+                Webcam Status
+              </span>
+              <Badge
+                variant="outline"
+                className={
+                  isCameraActive
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px]"
+                    : cameraStatus === "unavailable"
+                    ? "bg-amber-50 text-amber-700 border-amber-200 text-[10px]"
+                    : "bg-stone-100 text-stone-600 border-stone-200 text-[10px]"
+                }
+              >
+                {isCameraActive ? "Enabled" : cameraStatus === "unavailable" ? "Unavailable" : "Disabled"}
+              </Badge>
+            </div>
+            {cameraPreviewStream ? (
+              <video
+                ref={(el) => {
+                  if (el && el.srcObject !== cameraPreviewStream) {
+                    el.srcObject = cameraPreviewStream;
+                    el.play().catch(() => {});
+                  }
+                }}
+                autoPlay
+                playsInline
+                muted
+                className="w-full h-28 rounded-xl object-cover bg-black border border-stone-200"
+              />
+            ) : (
+              <p className="text-[11px] text-stone-500 leading-relaxed min-h-[44px]">
+                {cameraError || "Checking webcam availability..."}
+              </p>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => (isCameraActive ? stopCameraShare() : startCameraStream(exam.teacher_id, exam.id))}
+              className="w-full h-8 text-[11px] rounded-xl"
+            >
+              {isCameraActive ? "Disable Webcam" : "Enable / Retry Webcam"}
+            </Button>
           </div>
-          <ul className="list-disc list-inside space-y-1 text-[11px] text-amber-800/90 pl-1">
-            <li>Keep this window focused throughout the entire assessment.</li>
-            <li>Tab-Switch Warning 1: First violation triggers an instant warning banner.</li>
-            <li>Tab-Switch Warning 2: Final warning is issued to your workstation.</li>
-            <li>Tab-Switch Violation 3: Automatically BLOCKS your exam and disables submissions.</li>
-          </ul>
+
+          <div className="p-4 rounded-2xl border border-stone-200 bg-[#FAF9F6] space-y-2.5 flex flex-col justify-between">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                  <Monitor className={`w-4 h-4 ${isSharing ? "text-emerald-600" : "text-stone-400"}`} />
+                  Screen Share
+                </span>
+                <Badge
+                  variant="outline"
+                  className={
+                    isSharing
+                      ? "bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px]"
+                      : "bg-stone-100 text-stone-600 border-stone-200 text-[10px]"
+                  }
+                >
+                  {isSharing ? "Sharing" : requiresScreenShare ? "Requested" : "Optional"}
+                </Badge>
+              </div>
+              <p className="text-[11px] text-stone-500 leading-relaxed">
+                {screenError || "Share your desktop or window with your instructor during the coding assessment."}
+              </p>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={async () => {
+                try {
+                  if (isSharing) {
+                    await stopScreenShare();
+                  } else {
+                    await startScreenShare(exam.teacher_id, exam.id);
+                    toast.success("Live screen streaming authorized and active.");
+                  }
+                } catch (err: any) {
+                  toast.error(err?.message || "Could not start screen sharing.");
+                }
+              }}
+              className="w-full h-8 text-[11px] rounded-xl"
+            >
+              {isSharing ? "Stop Screen Share" : "Share Screen Now"}
+            </Button>
+          </div>
         </div>
 
-        <div className="space-y-2.5 pt-2">
+        <div className="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 text-xs text-amber-900 space-y-1">
+          <div className="flex items-center gap-2 font-bold text-amber-800">
+            <ShieldAlert className="w-4 h-4 text-[#D97706]" />
+            Tab-Switch Supervision Policy
+          </div>
+          <p className="text-[11px] text-amber-800/90">
+            Keep this window focused during the exam. Exceeding 3 tab switches automatically locks the session until instructor approval.
+          </p>
+        </div>
+
+        <div className="space-y-2 pt-1">
           <Button
-            onClick={handleAuthorizeScreenShare}
+            onClick={() => setProctoringEntered(true)}
             className="w-full h-11 text-xs font-bold bg-[#D97706] hover:bg-[#B45309] text-white rounded-xl shadow-xs gap-2"
           >
-            <Video className="w-4 h-4" /> Authorize Screen Share & Enter Lab Exam
-          </Button>
-
-          <Button
-            variant="outline"
-            onClick={() => setScreenShareSkipped(true)}
-            className="w-full text-xs text-slate-700 hover:text-slate-900 rounded-xl"
-          >
-            Enter Lab Exam Directly (Screen Share Optional)
+            <Code className="w-4 h-4" /> Enter Coding Lab Workspace
           </Button>
 
           <Button
             variant="ghost"
-            onClick={() => onExitRef.current()}
+            onClick={() => {
+              cleanupStreams();
+              onExitRef.current();
+            }}
             className="w-full text-xs text-stone-500 hover:text-slate-900 rounded-xl"
           >
             <ArrowLeft className="w-3.5 h-3.5 mr-1" /> Return to Practice Sandbox
@@ -737,11 +1201,45 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
               </Badge>
             )}
 
-            {isSharing && (
-              <Badge variant="outline" className="text-[10px] bg-emerald-50 text-emerald-700 border-emerald-200 font-mono hidden sm:inline-flex">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse mr-1" /> Screen Transmitting
-              </Badge>
-            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => (isCameraActive ? stopCameraShare() : startCameraStream(exam?.teacher_id, examId))}
+              title={cameraError || "Toggle live webcam proctoring"}
+              className={`h-7 text-[10px] font-bold rounded-lg gap-1 ${
+                isCameraActive
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : cameraStatus === "unavailable"
+                  ? "bg-amber-50 text-amber-700 border-amber-200"
+                  : "bg-stone-50 text-stone-600 border-stone-200"
+              }`}
+            >
+              {isCameraActive ? <Camera className="w-3 h-3" /> : <VideoOff className="w-3 h-3" />}
+              {isCameraActive ? "Cam Live" : cameraStatus === "unavailable" ? "Cam Unavailable" : "Cam Off"}
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={async () => {
+                try {
+                  if (isSharing) await stopScreenShare();
+                  else await startScreenShare(exam?.teacher_id, examId);
+                } catch (err: any) {
+                  toast.error(err?.message || "Failed to share screen");
+                }
+              }}
+              className={`h-7 text-[10px] font-bold rounded-lg gap-1 ${
+                isSharing
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : "bg-stone-50 text-stone-600 border-stone-200"
+              }`}
+            >
+              <Monitor className="w-3 h-3" />
+              {isSharing ? "Screen Live" : "Share Screen"}
+            </Button>
           </div>
 
           {/* Countdown Timer */}
@@ -805,7 +1303,7 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
                 Q{currentIdx + 1} of {questions.length}
               </Badge>
               <span className="font-bold text-xs text-slate-900 truncate">
-                {currentQuestion?.question_text || "Coding Problem"}
+                {currentQuestion?.title || currentQuestion?.question_text || "Coding Problem"}
               </span>
             </div>
             <Badge variant="secondary" className="text-[10px] font-bold">
@@ -817,18 +1315,44 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
             {/* Description */}
             <div className="space-y-1.5">
               <span className="text-[10px] uppercase font-bold text-stone-400 tracking-wider">
-                Problem Statement
+                Problem Description
               </span>
               <p className="text-slate-800 leading-relaxed font-sans whitespace-pre-wrap">
                 {currentQuestion?.question_text}
               </p>
             </div>
 
-            {/* Question Description / Requirements */}
+            {/* Input / Output Formats */}
+            {(currentQuestion?.input_format || currentQuestion?.output_format) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {currentQuestion?.input_format && (
+                  <div className="p-3 rounded-xl bg-stone-50 border border-stone-200/80 space-y-1">
+                    <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider block">
+                      Input Format
+                    </span>
+                    <p className="font-sans text-[11px] text-slate-700 whitespace-pre-wrap">
+                      {currentQuestion.input_format}
+                    </p>
+                  </div>
+                )}
+                {currentQuestion?.output_format && (
+                  <div className="p-3 rounded-xl bg-stone-50 border border-stone-200/80 space-y-1">
+                    <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider block">
+                      Output Format
+                    </span>
+                    <p className="font-sans text-[11px] text-slate-700 whitespace-pre-wrap">
+                      {currentQuestion.output_format}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Question Constraints */}
             {currentQuestion?.constraints && (
               <div className="p-3.5 rounded-xl bg-purple-50/40 border border-purple-200/60 space-y-1.5">
                 <span className="text-[10px] uppercase font-bold text-purple-700 tracking-wider block">
-                  Question Description & Requirements
+                  Constraints & Requirements
                 </span>
                 <p className="font-sans text-xs text-slate-800 whitespace-pre-wrap leading-relaxed">
                   {currentQuestion.constraints}
@@ -1091,6 +1615,12 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
                         </Badge>
                       </div>
 
+                      {testCaseResults[currentQuestion?.id || ""]?.stderr && (
+                        <div className="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/40 text-rose-300 text-[11px] whitespace-pre-wrap">
+                          {testCaseResults[currentQuestion?.id || ""]?.stderr}
+                        </div>
+                      )}
+
                       <div className="grid grid-cols-1 gap-2">
                         {testCaseResults[currentQuestion?.id || ""]?.results.map((r, rIdx) => (
                           <div
@@ -1291,17 +1821,19 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
 
           <div className="my-4 p-4 rounded-2xl bg-stone-50 border border-stone-200 text-xs space-y-2">
             <div className="flex items-center justify-between text-stone-600">
-              <span>Total Score:</span>
-              <span className="font-mono font-bold text-slate-900 text-sm">
-                {submittedData?.total_score ?? submission?.total_score ?? 0} Marks
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-stone-600">
               <span>Status:</span>
-              <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200 text-[10px]">
-                Submitted
+              <Badge className="bg-amber-100 text-amber-800 border-amber-200 text-[10px]">
+                {exam?.is_results_published ? "Results Published" : "Submitted – Results Pending"}
               </Badge>
             </div>
+            {exam?.is_results_published && (
+              <div className="flex items-center justify-between text-stone-600">
+                <span>Final Score:</span>
+                <span className="font-mono font-bold text-slate-900 text-sm">
+                  {submittedData?.score ?? submission?.score ?? 0} / {submittedData?.total_marks ?? submission?.total_marks ?? 0} Marks
+                </span>
+              </div>
+            )}
             <div className="flex items-center justify-between text-stone-600">
               <span>Tab Violations:</span>
               <span className="font-mono text-stone-700">
@@ -1312,7 +1844,10 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
 
           <DialogFooter className="mt-2">
             <Button
-              onClick={onExit}
+              onClick={() => {
+                cleanupStreams();
+                onExit();
+              }}
               className="w-full bg-[#D97706] hover:bg-[#B45309] text-white font-bold text-xs rounded-xl shadow-xs"
             >
               Return to Compiler Practice

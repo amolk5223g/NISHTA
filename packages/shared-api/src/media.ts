@@ -16,7 +16,11 @@ export const mediaApi = {
       can_publish: boolean;
       can_subscribe: boolean;
       webrtc_mode: string;
-      ice_servers: Array<{ urls: string | string[] }>;
+      ice_servers: Array<{
+        urls: string | string[];
+        username?: string;
+        credential?: string;
+      }>;
       is_configured: boolean;
     }>(`/media/${examId}/token`, {
       method: "POST",
@@ -40,15 +44,24 @@ export const mediaApi = {
 
   updateStreamState: (
     examId: string,
-    payload: { is_sharing?: boolean; is_camera?: boolean; is_camera_streaming?: boolean }
+    payload: {
+      is_sharing?: boolean;
+      is_camera?: boolean;
+      is_camera_streaming?: boolean;
+      camera_status?: "enabled" | "disabled" | "unavailable" | string;
+      connection_status?: string;
+    }
   ) =>
-    apiClient<{ is_sharing: boolean; is_camera: boolean; student_id: string }>(
-      `/media/${examId}/stream-state`,
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }
-    ),
+    apiClient<{
+      is_sharing: boolean;
+      is_camera: boolean;
+      is_camera_streaming?: boolean;
+      camera_status?: string;
+      student_id: string;
+    }>(`/media/${examId}/stream-state`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   broadcastAnnouncement: (examId: string, message: string, priority: string = "normal") =>
     apiClient<{ message: string; recipient_count: number }>(`/media/${examId}/broadcast`, {

@@ -65,10 +65,15 @@ def test_webrtc_signaling_and_monitoring_flow():
     }, headers=t_headers)
     assert e_resp.status_code == 201
     exam_id = e_resp.json()["id"]
+    exam_code = e_resp.json()["exam_code"]
 
     # Teacher starts exam
     start_resp = client.post(f"/api/v1/exams/{exam_id}/start", headers=t_headers)
     assert start_resp.status_code == 200
+
+    # Student joins exam using exam code
+    ex_join_resp = client.post(f"/api/v1/exams/{exam_id}/join", json={"exam_code": exam_code}, headers=s_headers)
+    assert ex_join_resp.status_code == 200
 
     # 4. Acquire WebSocket Tickets
     t_ticket_resp = client.post("/api/v1/auth/ws-ticket", json={"channel": "teacher"}, headers=t_headers)

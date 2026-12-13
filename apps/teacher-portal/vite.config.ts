@@ -22,6 +22,18 @@ export default defineConfig({
     },
   },
   server: {
+    host: true,
     port: 5174,
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-router-dom"],
+          "charts-vendor": ["recharts"],
+          "supabase-vendor": ["@supabase/supabase-js"],
+        },
+      },
+    },
   },
 });

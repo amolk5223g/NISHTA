@@ -2,6 +2,26 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { authApi } from "@/api/auth";
 import { useAuth } from "@/context/AuthContext";
 
+const resolveDevWsHost = (rawUrl: string): string => {
+  if (typeof window === "undefined" || !window.location?.hostname) {
+    return rawUrl;
+  }
+  const pageHost = window.location.hostname;
+  if (!pageHost || pageHost === "localhost" || pageHost === "127.0.0.1") {
+    return rawUrl;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
+      parsed.hostname = pageHost;
+      return parsed.toString().replace(/\/+$/, "");
+    }
+  } catch {
+    // ignore URL parse error
+  }
+  return rawUrl;
+};
+
 const getWsBaseUrl = (): string => {
   if (typeof window !== "undefined") {
     const custom = localStorage.getItem("custom_api_server");
@@ -12,20 +32,28 @@ const getWsBaseUrl = (): string => {
     }
   }
 
-  const envUrl = import.meta.env.VITE_WS_BASE_URL;
-  if (envUrl && !envUrl.includes("localhost") && !envUrl.includes("127.0.0.1")) {
-    return envUrl;
+  const envWsUrl = import.meta.env.VITE_WS_BASE_URL;
+  if (envWsUrl && envWsUrl.trim()) {
+    return resolveDevWsHost(envWsUrl.trim().replace(/\/+$/, ""));
+  }
+
+  const envApiUrl = import.meta.env.VITE_API_BASE_URL;
+  if (envApiUrl && envApiUrl.trim()) {
+    const trimmedApi = resolveDevWsHost(envApiUrl.trim());
+    const wsProto = trimmedApi.startsWith("https") ? "wss:" : "ws:";
+    const clean = trimmedApi.replace(/^https?:\/\//, "").replace(/\/api\/v1\/?$/, "").replace(/\/+$/, "");
+    return `${wsProto}//${clean}/ws`;
   }
 
   if (typeof window !== "undefined" && window.location) {
     const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const hostname = window.location.hostname;
+    const { hostname, host } = window.location;
     if (hostname && hostname !== "localhost" && hostname !== "127.0.0.1") {
-      return `${wsProto}//${hostname}:8000/ws`;
+      return `${wsProto}//${host}/ws`;
     }
   }
 
-  return envUrl || "ws://127.0.0.1:8000/ws";
+  return "ws://127.0.0.1:8000/ws";
 };
 
 interface RealtimeSocketOptions {

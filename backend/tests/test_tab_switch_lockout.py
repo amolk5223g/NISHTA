@@ -68,10 +68,19 @@ def test_setup():
     }, headers={"Authorization": f"Bearer {t_token}"})
     assert exam_res.status_code == 201
     exam_id = exam_res.json()["id"]
+    exam_code = exam_res.json()["exam_code"]
 
     # Teacher starts exam
     act_res = client.post(f"/api/v1/exams/{exam_id}/start", headers={"Authorization": f"Bearer {t_token}"})
     assert act_res.status_code == 200
+
+    # Student verifies exam code before accessing session
+    ex_join = client.post(
+        f"/api/v1/exams/{exam_id}/join",
+        json={"exam_code": exam_code},
+        headers={"Authorization": f"Bearer {s_token}"},
+    )
+    assert ex_join.status_code == 200
 
     yield {
         "client": client,
@@ -157,11 +166,9 @@ def test_tab_switch_enforcement_and_teacher_unlock(test_setup):
     assert unlock_res.json()["status"] == "unlocked"
     assert unlock_res.json()["student_id"] == student_id
 
-    # 6. Verify audit logs recorded both the request and teacher authorization
-    db = test_setup["db"]
-    audit_logs = db.query(AuditLog).filter(
-        AuditLog.action.in_(["STUDENT_REQUESTED_EXAM_UNLOCK", "TEACHER_GRANTED_EXAM_UNLOCK"])
-    ).all()
-    actions = [l.action for l in audit_logs]
+    # 6. Verify audit logs recorded both the request and teacher authorization via API
+    audit_res = client.get("/api/v1/audit/records", headers=t_headers)
+    assert audit_res.status_code == 200
+    actions = [rec["action"] for rec in audit_res.json()]
     assert "STUDENT_REQUESTED_EXAM_UNLOCK" in actions
     assert "TEACHER_GRANTED_EXAM_UNLOCK" in actions

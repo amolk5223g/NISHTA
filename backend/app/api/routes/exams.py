@@ -3,17 +3,21 @@ import secrets
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Body, Response
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
 from backend.app.core.database import get_db
 from backend.app.core.dependencies import get_current_user, require_teacher
+from backend.app.core.security import check_access_code_rate_limit, hash_access_code, verify_access_code
 from backend.app.models import (
-    User, Classroom, ClassroomEnrollment, ExamSession, DeviceSession, Device,
+    User, Classroom, ClassroomEnrollment, ExamSession, ExamParticipation, DeviceSession, Device,
     ExamQuestion, ExamSubmission, StudentAnswer, StudentQuestionAssignment,
     ActivityEvent, Notification, QuestionBank, QuestionBankItem,
-    ExamQuestionSnapshot, ExamMediaSession
+    ExamQuestionSnapshot, ExamMediaSession, MediaSessionParticipant
 )
 from backend.app.schemas import (
-    ExamCreate, ExamUpdate, ExamResponse, ExamJoinRequest, ExamActionResponse,
+    ExamCreate, ExamUpdate, ExamResponse, ExamJoinRequest, ExamJoinByCodeRequest,
+    ExamAccessCodeStatusRequest, ExamActionResponse,
     ExamGrantTimeRequest, ExamGrantTimeResponse,
     ExamQuestionCreate, ExamQuestionUpdate, ExamQuestionResponse,
     SaveAnswerRequest, StudentAnswerResponse, ExamSubmitRequest,
@@ -31,6 +35,180 @@ from backend.app.services.pdf_service import generate_exam_result_pdf
 from backend.app.websocket.manager import ws_manager
 
 router = APIRouter(prefix="/exams", tags=["Exam Mode"])
+
+
+def _normalize_code_output(raw: Optional[str]) -> str:
+    """Normalize stdout/expected strings across CRLF/LF and trailing spaces/newlines."""
+    if raw is None:
+        return ""
+    lines = str(raw).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(line.rstrip() for line in lines).strip()
+
+
+def _evaluate_coding_question(
+    question: ExamQuestion,
+    language: str,
+    code: str,
+    timeout_seconds: float = 5.0
+) -> Dict[str, Any]:
+    """
+    Strictly evaluates student code against teacher-defined test cases (or sample_input/sample_output
+    when no test_cases list was supplied). Never marks empty code or merely compiling code as passed
+    without a matching expected output.
+    """
+    raw_code = (code or "").strip()
+    if not raw_code:
+        return {
+            "status": "failed",
+            "stdout": "",
+            "stderr": "No source code submitted.",
+            "execution_time_ms": 0.0,
+            "total_test_cases": 0,
+            "passed_test_cases": 0,
+            "test_cases": [],
+            "passed": False,
+            "marks_awarded": 0.0,
+            "marks_total": float(question.marks or 1),
+        }
+
+    test_cases = list(question.test_cases or [])
+    if not test_cases and question.sample_output is not None and str(question.sample_output).strip() != "":
+        test_cases = [
+            {
+                "input": question.sample_input or "",
+                "expected_output": str(question.sample_output),
+                "is_hidden": False,
+                "marks": question.marks or 1,
+            }
+        ]
+
+    q_marks = float(question.marks or 1)
+    if not test_cases:
+        exec_res = execute_code(
+            language=language,
+            code=code,
+            stdin=question.sample_input or "",
+            timeout_seconds=timeout_seconds,
+        )
+        return {
+            "status": exec_res.get("status", "failed") if exec_res.get("status") != "success" else "failed",
+            "stdout": exec_res.get("stdout", ""),
+            "stderr": exec_res.get("stderr", "") or exec_res.get("compilation_error", "") or "No teacher-defined expected output or test cases configured for grading.",
+            "execution_time_ms": float(exec_res.get("execution_time_ms", 0.0) or 0.0),
+            "total_test_cases": 0,
+            "passed_test_cases": 0,
+            "test_cases": [],
+            "passed": False,
+            "marks_awarded": 0.0,
+            "marks_total": q_marks,
+        }
+
+    results: List[Dict[str, Any]] = []
+    passed_count = 0
+    overall_status = "success"
+    total_time_ms = 0.0
+    total_weight = 0.0
+    earned_weight = 0.0
+    compile_error_msg: Optional[str] = None
+    first_stderr = ""
+
+    for idx, tc in enumerate(test_cases, start=1):
+        tc_in = str(tc.get("input", "") or "")
+        tc_expected_raw = "" if tc.get("expected_output") is None else str(tc.get("expected_output"))
+        is_hidden = bool(tc.get("is_hidden", False))
+        try:
+            tc_weight = max(0.0, float(tc.get("marks") if tc.get("marks") is not None else 1.0))
+        except (ValueError, TypeError):
+            tc_weight = 1.0
+        total_weight += tc_weight
+
+        if compile_error_msg is not None:
+            if overall_status == "success":
+                overall_status = "compilation_error"
+            item = {
+                "index": idx,
+                "is_hidden": is_hidden,
+                "passed": False,
+                "status": "compilation_error",
+                "marks": tc_weight,
+                "marks_awarded": 0.0,
+                "execution_time_ms": 0.0,
+                "input": "[HIDDEN TEST CASE]" if is_hidden else tc_in,
+                "expected_output": "[HIDDEN TEST CASE]" if is_hidden else tc_expected_raw.strip(),
+                "actual_output": "[COMPILATION ERROR]" if is_hidden else "",
+            }
+            results.append(item)
+            continue
+
+        tc_res = execute_code(
+            language=language,
+            code=code,
+            stdin=tc_in,
+            timeout_seconds=timeout_seconds,
+        )
+        tc_status = tc_res.get("status", "success")
+        tc_time = float(tc_res.get("execution_time_ms", 0.0) or 0.0)
+        total_time_ms += tc_time
+
+        if tc_status == "compilation_error":
+            compile_error_msg = tc_res.get("compilation_error") or tc_res.get("stderr") or "Compilation error"
+            if not first_stderr:
+                first_stderr = compile_error_msg
+        elif not first_stderr and tc_res.get("stderr"):
+            first_stderr = str(tc_res.get("stderr") or "")
+
+        tc_out_raw = tc_res.get("stdout") or ""
+        norm_actual = _normalize_code_output(tc_out_raw)
+        norm_expected = _normalize_code_output(tc_expected_raw)
+
+        passed = (tc_status == "success" and norm_actual == norm_expected)
+        if passed:
+            passed_count += 1
+            earned_weight += tc_weight
+        elif overall_status == "success":
+            overall_status = tc_status if tc_status != "success" else "failed"
+
+        item = {
+            "index": idx,
+            "is_hidden": is_hidden,
+            "passed": passed,
+            "status": "passed" if passed else (tc_status if tc_status != "success" else "wrong_answer"),
+            "marks": tc_weight,
+            "marks_awarded": tc_weight if passed else 0.0,
+            "execution_time_ms": tc_time,
+        }
+        if not is_hidden:
+            item["input"] = tc_in
+            item["expected_output"] = tc_expected_raw.strip()
+            item["actual_output"] = tc_out_raw.strip()
+            if tc_res.get("stderr") or tc_res.get("compilation_error"):
+                item["error"] = (tc_res.get("compilation_error") or tc_res.get("stderr") or "").strip()
+        else:
+            item["input"] = "[HIDDEN TEST CASE]"
+            item["expected_output"] = "[HIDDEN TEST CASE]"
+            item["actual_output"] = "[PASSED]" if passed else "[OUTPUT SECURED]"
+
+        results.append(item)
+
+    total_count = len(test_cases)
+    is_all_passed = (passed_count == total_count and total_count > 0)
+    if total_weight > 0:
+        marks_awarded = round((earned_weight / total_weight) * q_marks, 2)
+    else:
+        marks_awarded = round((float(passed_count) / float(total_count) * q_marks), 2) if total_count > 0 else 0.0
+
+    return {
+        "status": overall_status,
+        "stdout": "",
+        "stderr": first_stderr,
+        "execution_time_ms": round(total_time_ms, 2),
+        "total_test_cases": total_count,
+        "passed_test_cases": passed_count,
+        "test_cases": results,
+        "passed": is_all_passed,
+        "marks_awarded": marks_awarded,
+        "marks_total": q_marks,
+    }
 
 CANONICAL_EXAM_QUESTIONS_TEMPLATE: Dict[str, Any] = {
     "schemaVersion": "1.0",
@@ -199,6 +377,119 @@ def get_exam_questions_template(
     return CANONICAL_EXAM_QUESTIONS_TEMPLATE
 
 
+def _get_exam_or_404(db: Session, exam_id: str) -> ExamSession:
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
+    if not exam:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    return exam
+
+
+def _serialize_exam_for_user(
+    exam: ExamSession,
+    role: str,
+    has_joined: Optional[bool] = None,
+) -> ExamResponse:
+    res = ExamResponse.model_validate(exam)
+    if role != "teacher":
+        res.exam_code = "******"
+    res.has_joined = has_joined
+    return res
+
+
+def _require_student_exam_participation(
+    db: Session,
+    exam: ExamSession,
+    student_id: str,
+    allow_submitted_view: bool = False,
+) -> Optional[ExamParticipation]:
+    enrollment = (
+        db.query(ClassroomEnrollment)
+        .filter(
+            ClassroomEnrollment.classroom_id == exam.classroom_id,
+            ClassroomEnrollment.student_id == student_id,
+        )
+        .first()
+    )
+    if not enrollment:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not enrolled in this examination classroom",
+        )
+
+    participation = (
+        db.query(ExamParticipation)
+        .filter(
+            ExamParticipation.exam_id == exam.id,
+            ExamParticipation.student_id == student_id,
+        )
+        .first()
+    )
+    if participation:
+        return participation
+
+    if allow_submitted_view:
+        submission = (
+            db.query(ExamSubmission)
+            .filter(
+                ExamSubmission.exam_id == exam.id,
+                ExamSubmission.student_id == student_id,
+            )
+            .first()
+        )
+        if submission:
+            return None
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Access code verification required: enter the teacher-provided examination code before accessing this exam.",
+    )
+
+
+def _record_exam_participation(
+    db: Session,
+    exam_id: str,
+    student_id: str,
+    device_id: Optional[str] = None,
+) -> ExamParticipation:
+    existing = (
+        db.query(ExamParticipation)
+        .filter(
+            ExamParticipation.exam_id == exam_id,
+            ExamParticipation.student_id == student_id,
+        )
+        .first()
+    )
+    if existing:
+        if device_id and not existing.device_id:
+            existing.device_id = device_id
+            db.commit()
+        return existing
+
+    participation = ExamParticipation(
+        exam_id=exam_id,
+        student_id=student_id,
+        device_id=device_id,
+    )
+    db.add(participation)
+    try:
+        db.commit()
+        db.refresh(participation)
+        return participation
+    except IntegrityError:
+        db.rollback()
+        existing = (
+            db.query(ExamParticipation)
+            .filter(
+                ExamParticipation.exam_id == exam_id,
+                ExamParticipation.student_id == student_id,
+            )
+            .first()
+        )
+        if existing:
+            return existing
+        raise
+
+
 @router.post("", response_model=ExamResponse, status_code=status.HTTP_201_CREATED)
 def create_exam(
     req: ExamCreate,
@@ -225,6 +516,8 @@ def create_exam(
         title=req.title.strip(),
         description=req.description.strip() if req.description else None,
         exam_code=exam_code,
+        exam_code_hash=hash_access_code(exam_code),
+        is_access_code_enabled=True,
         duration_minutes=req.duration_minutes,
         scheduled_start=scheduled_start,
         status="draft",
@@ -242,10 +535,30 @@ def create_exam(
         actor_user_id=current_user.id,
         target_resource=exam.id,
         ip_address=client_ip,
-        details={"title": exam.title, "exam_code": exam.exam_code, "exam_type": exam.exam_type}
+        details={"title": exam.title, "exam_type": exam.exam_type}
     )
 
     return exam
+
+
+@router.get("/dashboard/stats")
+def get_teacher_exam_dashboard_stats(
+    current_user: User = Depends(require_teacher),
+    db: Session = Depends(get_db)
+):
+    """Lightweight aggregated submission counts per exam for Teacher Dashboard (eliminates N+1 HTTP calls)."""
+    rows = (
+        db.query(ExamSubmission.exam_id, func.count(ExamSubmission.id))
+        .join(ExamSession, ExamSubmission.exam_id == ExamSession.id)
+        .filter(ExamSession.teacher_id == current_user.id, ExamSession.is_archived.is_(False))
+        .group_by(ExamSubmission.exam_id)
+        .all()
+    )
+    by_exam = {str(eid): int(cnt) for eid, cnt in rows}
+    return {
+        "total_submissions": sum(by_exam.values()),
+        "submissions_by_exam": by_exam,
+    }
 
 
 @router.get("", response_model=List[ExamResponse])
@@ -254,13 +567,103 @@ def list_exams(
     db: Session = Depends(get_db)
 ):
     if current_user.role == "teacher":
-        return db.query(ExamSession).filter(ExamSession.teacher_id == current_user.id).all()
+        exams = (
+            db.query(ExamSession)
+            .filter(ExamSession.teacher_id == current_user.id, ExamSession.is_archived.is_(False))
+            .order_by(ExamSession.created_at.desc())
+            .all()
+        )
+        return [ExamResponse.model_validate(e) for e in exams]
+
     enrollments = db.query(ClassroomEnrollment).filter(ClassroomEnrollment.student_id == current_user.id).all()
     classroom_ids = [e.classroom_id for e in enrollments]
-    return db.query(ExamSession).filter(
-        ExamSession.classroom_id.in_(classroom_ids),
-        ExamSession.status.in_(["scheduled", "active", "paused", "ended"])
-    ).all()
+    if not classroom_ids:
+        return []
+
+    exams = (
+        db.query(ExamSession)
+        .filter(
+            ExamSession.classroom_id.in_(classroom_ids),
+            ExamSession.is_archived.is_(False),
+            ExamSession.status.in_(["scheduled", "active", "paused", "ended"]),
+        )
+        .order_by(ExamSession.created_at.desc())
+        .all()
+    )
+    joined_rows = db.query(ExamParticipation.exam_id).filter(ExamParticipation.student_id == current_user.id).all()
+    joined_ids = {str(r[0]) for r in joined_rows}
+    submitted_rows = db.query(ExamSubmission.exam_id).filter(ExamSubmission.student_id == current_user.id).all()
+    joined_ids.update(str(r[0]) for r in submitted_rows)
+
+    return [_serialize_exam_for_user(e, "student", has_joined=(str(e.id) in joined_ids)) for e in exams]
+
+
+@router.post("/join-by-code", response_model=ExamResponse)
+def join_exam_by_code(
+    req: ExamJoinByCodeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    if current_user.role != "student":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only students can join exams")
+
+    client_ip = request.client.host if request.client else "unknown"
+    if not check_access_code_rate_limit(f"exam_join:{current_user.id}:{client_ip}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many invalid exam access code attempts. Please wait a minute and try again."
+        )
+
+    clean_code = req.exam_code.strip().upper()
+    code_hash = hash_access_code(clean_code)
+    exam = db.query(ExamSession).filter(ExamSession.exam_code_hash == code_hash, ExamSession.is_archived.is_(False)).first()
+    if not exam:
+        exam = db.query(ExamSession).filter(ExamSession.exam_code == clean_code, ExamSession.is_archived.is_(False)).first()
+
+    if not exam or not verify_access_code(clean_code, exam.exam_code_hash, exam.exam_code):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid exam entry code")
+
+    if not getattr(exam, "is_access_code_enabled", True):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Examination access code is currently disabled")
+
+    if exam.status == "draft":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Examination has not been published yet")
+
+    if exam.status not in ["scheduled", "active"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot join exam in state {exam.status}")
+
+    enrollment = db.query(ClassroomEnrollment).filter(
+        ClassroomEnrollment.classroom_id == exam.classroom_id,
+        ClassroomEnrollment.student_id == current_user.id
+    ).first()
+    if not enrollment:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Student is not enrolled in this classroom cohort")
+
+    _record_exam_participation(db, exam.id, current_user.id, req.device_id)
+
+    if req.device_id:
+        device = db.query(Device).filter(Device.id == req.device_id).first()
+        if device:
+            dev_session = DeviceSession(
+                device_id=device.id,
+                student_id=current_user.id,
+                session_id=exam.id,
+                mode="exam",
+                is_active=True
+            )
+            db.add(dev_session)
+            db.commit()
+
+    log_action(
+        db,
+        action="STUDENT_JOINED_EXAM",
+        actor_user_id=current_user.id,
+        target_resource=exam.id,
+        ip_address=client_ip
+    )
+
+    return _serialize_exam_for_user(exam, "student", has_joined=True)
 
 
 @router.get("/{exam_id}", response_model=ExamResponse)
@@ -269,22 +672,38 @@ def get_exam(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if current_user.role == "teacher":
         if exam.teacher_id != current_user.id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
-    else:
-        enrollment = db.query(ClassroomEnrollment).filter(
-            ClassroomEnrollment.classroom_id == exam.classroom_id,
-            ClassroomEnrollment.student_id == current_user.id
-        ).first()
-        if not enrollment:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not enrolled in this examination classroom")
+        return ExamResponse.model_validate(exam)
 
-    return exam
+    enrollment = db.query(ClassroomEnrollment).filter(
+        ClassroomEnrollment.classroom_id == exam.classroom_id,
+        ClassroomEnrollment.student_id == current_user.id
+    ).first()
+    if not enrollment:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not enrolled in this examination classroom")
+
+    if exam.status == "draft":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Examination has not been published yet")
+
+    participation = (
+        db.query(ExamParticipation)
+        .filter(ExamParticipation.exam_id == exam.id, ExamParticipation.student_id == current_user.id)
+        .first()
+    )
+    has_joined = bool(participation)
+    if not has_joined:
+        submission = (
+            db.query(ExamSubmission)
+            .filter(ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == current_user.id)
+            .first()
+        )
+        has_joined = bool(submission)
+
+    return _serialize_exam_for_user(exam, "student", has_joined=has_joined)
 
 
 @router.patch("/{exam_id}", response_model=ExamResponse)
@@ -294,9 +713,7 @@ def update_exam(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -322,6 +739,100 @@ def update_exam(
     return exam
 
 
+@router.delete("/{exam_id}")
+async def delete_or_archive_exam(
+    exam_id: str,
+    request: Request,
+    current_user: User = Depends(require_teacher),
+    db: Session = Depends(get_db)
+):
+    """
+    Deletes an examination owned by the teacher.
+    Safely archives exams that already have student submissions/answers/participations to preserve academic records,
+    or permanently removes empty/unused exam drafts. Broadcasts real-time deletion to connected portals.
+    """
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied: Not your exam")
+
+    has_submissions = db.query(ExamSubmission.id).filter(ExamSubmission.exam_id == exam_id).first() is not None
+    has_answers = db.query(StudentAnswer.id).filter(StudentAnswer.exam_id == exam_id).first() is not None
+    has_participations = db.query(ExamParticipation.id).filter(ExamParticipation.exam_id == exam_id).first() is not None
+
+    now = datetime.now(timezone.utc)
+    exam_title = exam.title
+    client_ip = request.client.host if request.client else None
+
+    if has_submissions or has_answers or has_participations:
+        exam.is_archived = True
+        exam.archived_at = now
+        if exam.status != "ended":
+            exam.status = "ended"
+            exam.actual_end = exam.actual_end or now
+        media_session = db.query(ExamMediaSession).filter(ExamMediaSession.exam_id == exam_id).first()
+        if media_session:
+            media_session.status = "ended"
+            media_session.closed_at = media_session.closed_at or now
+        for part in db.query(MediaSessionParticipant).filter(MediaSessionParticipant.exam_id == exam_id).all():
+            part.is_sharing_screen = False
+            part.is_camera_on = False
+            part.is_camera_streaming = False
+            part.camera_status = "disabled"
+            part.connection_status = "disconnected"
+            part.left_at = part.left_at or now
+        db.commit()
+
+        log_action(
+            db,
+            action="EXAM_ARCHIVED",
+            actor_user_id=current_user.id,
+            target_resource=exam_id,
+            ip_address=client_ip,
+            details={"title": exam_title, "preserved_records": True},
+        )
+        result_payload = {
+            "status": "archived",
+            "archived": True,
+            "deleted": False,
+            "exam_id": exam_id,
+            "message": f"Examination '{exam_title}' archived safely while preserving student submissions and results.",
+        }
+    else:
+        db.query(StudentQuestionAssignment).filter(StudentQuestionAssignment.exam_id == exam_id).delete(synchronize_session=False)
+        db.query(ExamQuestionSnapshot).filter(ExamQuestionSnapshot.exam_id == exam_id).delete(synchronize_session=False)
+        db.query(MediaSessionParticipant).filter(MediaSessionParticipant.exam_id == exam_id).delete(synchronize_session=False)
+        db.query(ExamMediaSession).filter(ExamMediaSession.exam_id == exam_id).delete(synchronize_session=False)
+        db.delete(exam)
+        db.commit()
+
+        log_action(
+            db,
+            action="EXAM_DELETED",
+            actor_user_id=current_user.id,
+            target_resource=exam_id,
+            ip_address=client_ip,
+            details={"title": exam_title, "preserved_records": False},
+        )
+        result_payload = {
+            "status": "deleted",
+            "archived": False,
+            "deleted": True,
+            "exam_id": exam_id,
+            "message": f"Examination '{exam_title}' deleted successfully.",
+        }
+
+    ws_event = {
+        "type": "exam_deleted",
+        "exam_id": exam_id,
+        "exam_title": exam_title,
+        "archived": result_payload["archived"],
+        "message": f"Examination '{exam_title}' has been removed by your instructor.",
+    }
+    await ws_manager.broadcast_to_teachers(ws_event)
+    await ws_manager.broadcast_to_students(ws_event)
+    return result_payload
+
+
 @router.post("/{exam_id}/join", response_model=ExamResponse)
 def join_exam(
     exam_id: str,
@@ -331,17 +842,28 @@ def join_exam(
     db: Session = Depends(get_db)
 ):
     if current_user.role != "student":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only students can join exams")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only students can join exams")
 
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    client_ip = request.client.host if request.client else "unknown"
+    if not check_access_code_rate_limit(f"exam_join:{current_user.id}:{client_ip}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many invalid exam access code attempts. Please wait a minute and try again."
+        )
 
-    if exam.exam_code != req.exam_code.strip().upper():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid exam entry code")
+    exam = _get_exam_or_404(db, exam_id)
 
-    if exam.status not in ["scheduled", "active", "draft"]:
+    if not getattr(exam, "is_access_code_enabled", True):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Examination access code is currently disabled")
+
+    if exam.status == "draft":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Examination has not been published yet")
+
+    if exam.status not in ["scheduled", "active"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot join exam in state {exam.status}")
+
+    if not verify_access_code(req.exam_code, exam.exam_code_hash, exam.exam_code):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid exam entry code")
 
     enrollment = db.query(ClassroomEnrollment).filter(
         ClassroomEnrollment.classroom_id == exam.classroom_id,
@@ -349,6 +871,8 @@ def join_exam(
     ).first()
     if not enrollment:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Student is not enrolled in this classroom cohort")
+
+    _record_exam_participation(db, exam.id, current_user.id, req.device_id)
 
     if req.device_id:
         device = db.query(Device).filter(Device.id == req.device_id).first()
@@ -363,7 +887,6 @@ def join_exam(
             db.add(dev_session)
             db.commit()
 
-    client_ip = request.client.host if request.client else None
     log_action(
         db,
         action="STUDENT_JOINED_EXAM",
@@ -372,7 +895,67 @@ def join_exam(
         ip_address=client_ip
     )
 
-    return exam
+    return _serialize_exam_for_user(exam, "student", has_joined=True)
+
+
+@router.post("/{exam_id}/regenerate-code", response_model=ExamResponse)
+def regenerate_exam_code(
+    exam_id: str,
+    request: Request,
+    current_user: User = Depends(require_teacher),
+    db: Session = Depends(get_db)
+):
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+
+    new_code = generate_exam_code()
+    while db.query(ExamSession).filter(ExamSession.exam_code == new_code).first():
+        new_code = generate_exam_code()
+
+    exam.exam_code = new_code
+    exam.exam_code_hash = hash_access_code(new_code)
+    exam.is_access_code_enabled = True
+    db.commit()
+    db.refresh(exam)
+
+    client_ip = request.client.host if request.client else None
+    log_action(
+        db,
+        action="EXAM_CODE_REGENERATED",
+        actor_user_id=current_user.id,
+        target_resource=exam.id,
+        ip_address=client_ip,
+    )
+    return ExamResponse.model_validate(exam)
+
+
+@router.patch("/{exam_id}/access-code-status", response_model=ExamResponse)
+def toggle_exam_access_code_status(
+    exam_id: str,
+    req: ExamAccessCodeStatusRequest,
+    request: Request,
+    current_user: User = Depends(require_teacher),
+    db: Session = Depends(get_db)
+):
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+
+    exam.is_access_code_enabled = req.enabled
+    db.commit()
+    db.refresh(exam)
+
+    client_ip = request.client.host if request.client else None
+    log_action(
+        db,
+        action="EXAM_CODE_TOGGLED",
+        actor_user_id=current_user.id,
+        target_resource=exam.id,
+        ip_address=client_ip,
+        details={"is_access_code_enabled": req.enabled},
+    )
+    return ExamResponse.model_validate(exam)
 
 
 @router.post("/{exam_id}/start", response_model=ExamActionResponse)
@@ -382,9 +965,7 @@ async def start_exam(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -448,8 +1029,8 @@ async def pause_exam(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam or exam.teacher_id != current_user.id:
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     if exam.status != "active":
@@ -473,8 +1054,8 @@ async def resume_exam(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam or exam.teacher_id != current_user.id:
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     if exam.status != "paused":
@@ -498,8 +1079,8 @@ async def end_exam(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam or exam.teacher_id != current_user.id:
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     if exam.status == "ended":
@@ -514,13 +1095,154 @@ async def end_exam(
         media_session.status = "ended"
         media_session.closed_at = now
 
+    active_participants = db.query(MediaSessionParticipant).filter(
+        MediaSessionParticipant.exam_id == exam.id
+    ).all()
+    for part in active_participants:
+        part.is_sharing_screen = False
+        part.is_camera_on = False
+        part.is_camera_streaming = False
+        part.camera_status = "disabled"
+        part.connection_status = "disconnected"
+        part.left_at = now
+
+    db.query(DeviceSession).filter(
+        DeviceSession.session_id == str(exam.id),
+        DeviceSession.is_active.is_(True)
+    ).update({"is_active": False}, synchronize_session=False)
+
+    # Finalize saved in-progress answers for joined students when policy permits (default True)
+    policy = exam.policy_config or {}
+    if policy.get("finalize_on_end", True):
+        participations = db.query(ExamParticipation).filter(ExamParticipation.exam_id == exam.id).all()
+        existing_sub_student_ids = {
+            str(r[0]) for r in db.query(ExamSubmission.student_id).filter(ExamSubmission.exam_id == exam.id).all()
+        }
+        all_questions = db.query(ExamQuestion).filter(ExamQuestion.exam_id == exam.id).order_by(ExamQuestion.order_num).all()
+        passing_pct = getattr(exam, "passing_percentage", 40) or 40
+
+        for part_rec in participations:
+            sid = str(part_rec.student_id)
+            if sid in existing_sub_student_ids:
+                continue
+            saved_answers = db.query(StudentAnswer).filter(
+                StudentAnswer.exam_id == exam.id,
+                StudentAnswer.student_id == sid
+            ).all()
+            if not saved_answers:
+                part_rec.status = "closed"
+                continue
+
+            if bool(policy.get("random_question_assignment", False)):
+                asg_rows = db.query(StudentQuestionAssignment).filter(
+                    StudentQuestionAssignment.exam_id == exam.id,
+                    StudentQuestionAssignment.student_id == sid
+                ).all()
+                q_ids = {str(a.question_id) for a in asg_rows}
+                stu_questions = [q for q in all_questions if str(q.id) in q_ids] or all_questions
+            else:
+                stu_questions = all_questions
+
+            ans_by_q = {a.question_id: a for a in saved_answers}
+            total_marks = sum(q.marks for q in stu_questions)
+            score = 0
+            for q in stu_questions:
+                ans = ans_by_q.get(q.id)
+                if not ans:
+                    continue
+                q_type = q.question_type or "mcq"
+                is_correct = False
+                if q_type in ("mcq", "true_false"):
+                    if ans.selected_option_index is not None and ans.selected_option_index == q.correct_option_index:
+                        is_correct = True
+                elif q_type == "multiple_select":
+                    stu_picks = sorted(list(set(ans.selected_options or [])))
+                    corr_picks = sorted(list(set(q.correct_answers or [])))
+                    if stu_picks and stu_picks == corr_picks:
+                        is_correct = True
+                elif q_type == "short_answer":
+                    stu_text = (ans.text_answer or "").strip().lower()
+                    accept_list = [str(x).strip().lower() for x in (q.correct_answers or []) if str(x).strip()]
+                    if not accept_list and q.options:
+                        accept_list = [str(x).strip().lower() for x in q.options if str(x).strip()]
+                    if stu_text and stu_text in accept_list:
+                        is_correct = True
+                elif q_type == "coding":
+                    code = (ans.code_submission or ans.text_answer or "").strip()
+                    lang = ans.code_language or "python"
+                    if code:
+                        eval_res = _evaluate_coding_question(q, lang, code, timeout_seconds=5.0)
+                        ans.test_case_results = [
+                            {
+                                "index": tc_r["index"],
+                                "passed": tc_r["passed"],
+                                "status": tc_r["status"],
+                                "is_hidden": tc_r["is_hidden"],
+                                "marks": tc_r.get("marks", 1),
+                                "marks_awarded": tc_r.get("marks_awarded", 0),
+                                "execution_time_ms": tc_r.get("execution_time_ms", 0.0),
+                            }
+                            for tc_r in eval_res["test_cases"]
+                        ]
+                        awarded = max(0, min(int(q.marks), int(round(eval_res["marks_awarded"]))))
+                        ans.is_correct = bool(eval_res["passed"])
+                        ans.marks_awarded = awarded
+                        score += awarded
+                        continue
+                ans.is_correct = is_correct
+                ans.marks_awarded = q.marks if is_correct else 0
+                if is_correct:
+                    score += q.marks
+
+            pct = round((score / total_marks * 100), 2) if total_marks > 0 else 0.0
+            tab_cnt = db.query(ActivityEvent).filter(
+                ActivityEvent.student_id == sid,
+                ActivityEvent.session_id == exam.id,
+                ActivityEvent.event_type == "tab_switch"
+            ).count()
+            auto_sub = ExamSubmission(
+                exam_id=exam.id,
+                student_id=sid,
+                score=score,
+                total_marks=total_marks,
+                percentage=pct,
+                is_passed=(pct >= passing_pct),
+                status="terminated",
+                tab_switch_count=tab_cnt,
+                is_blocked=(tab_cnt >= 3),
+                submitted_at=now
+            )
+            db.add(auto_sub)
+            db.flush()
+            for ans in saved_answers:
+                ans.submission_id = auto_sub.id
+            part_rec.status = "submitted"
+
+    enrolled_ids = {
+        str(r[0]) for r in db.query(ClassroomEnrollment.student_id).filter(ClassroomEnrollment.classroom_id == exam.classroom_id).all()
+    }
+    for sid in enrolled_ids:
+        db.add(Notification(
+            user_id=sid,
+            title=f"Exam Ended: {exam.title}",
+            message="The teacher has ended this examination. Your examination session has been closed.",
+            notification_type="exam_ended"
+        ))
+
     db.commit()
 
     client_ip = request.client.host if request.client else None
     log_action(db, action="EXAM_ENDED", actor_user_id=current_user.id, target_resource=exam.id, ip_address=client_ip)
 
-    await ws_manager.broadcast_to_teachers({"type": "exam_state_changed", "exam_id": exam.id, "status": "ended"})
-    await ws_manager.broadcast_to_students({"type": "exam_state_changed", "exam_id": exam.id, "status": "ended"})
+    end_payload = {
+        "type": "exam_state_changed",
+        "exam_id": exam.id,
+        "status": "ended",
+        "reason": "teacher_stopped",
+        "message": "The teacher has ended this examination. Your examination session has been closed.",
+    }
+    await ws_manager.broadcast_to_teachers(end_payload)
+    await ws_manager.broadcast_to_students(end_payload)
     return ExamActionResponse(id=exam.id, status=exam.status, message="Exam session finalized and sealed")
 
 
@@ -532,9 +1254,7 @@ async def grant_exam_time(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -588,9 +1308,7 @@ def create_exam_question(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied: Not your exam")
 
@@ -650,6 +1368,7 @@ def create_exam_question(
 
     question = ExamQuestion(
         exam_id=exam.id,
+        title=req.title.strip() if req.title else None,
         question_text=req.question_text.strip(),
         question_type=q_type,
         options=options,
@@ -659,6 +1378,8 @@ def create_exam_question(
         order_num=order_num,
         explanation=req.explanation.strip() if req.explanation else None,
         test_cases=req.test_cases or [],
+        input_format=req.input_format,
+        output_format=req.output_format,
         constraints=req.constraints,
         sample_input=req.sample_input,
         sample_output=req.sample_output,
@@ -677,21 +1398,23 @@ def get_exam_questions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if current_user.role == "teacher":
         if exam.teacher_id != current_user.id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
         return db.query(ExamQuestion).filter(ExamQuestion.exam_id == exam_id).order_by(ExamQuestion.order_num).all()
 
-    enrollment = db.query(ClassroomEnrollment).filter(
-        ClassroomEnrollment.classroom_id == exam.classroom_id,
-        ClassroomEnrollment.student_id == current_user.id
-    ).first()
-    if not enrollment:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not enrolled in this examination classroom")
+    if exam.status == "draft":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Examination has not been published yet")
+
+    _require_student_exam_participation(db, exam, current_user.id, allow_submitted_view=(exam.status == "ended"))
+
+    if exam.status == "ended" and not getattr(exam, "is_results_published", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="The teacher has ended this examination. Your examination session has been closed.",
+        )
 
     policy = exam.policy_config or {}
     is_random_assignment = bool(policy.get("random_question_assignment", False))
@@ -702,7 +1425,7 @@ def get_exam_questions(
         questions = db.query(ExamQuestion).filter(ExamQuestion.exam_id == exam_id).order_by(ExamQuestion.order_num).all()
 
     sanitized = []
-    show_answers = (exam.status == "ended")
+    show_answers = bool(getattr(exam, "is_results_published", False))
     for q in questions:
         sanitized_tc = []
         for i, tc in enumerate(q.test_cases or [], start=1):
@@ -725,6 +1448,7 @@ def get_exam_questions(
         sanitized.append(ExamQuestionResponse(
             id=q.id,
             exam_id=q.exam_id,
+            title=q.title,
             question_text=q.question_text,
             question_type=q.question_type or "mcq",
             options=q.options or [],
@@ -734,6 +1458,8 @@ def get_exam_questions(
             correct_option_index=q.correct_option_index if show_answers else None,
             correct_answers=q.correct_answers if show_answers else None,
             test_cases=sanitized_tc,
+            input_format=q.input_format,
+            output_format=q.output_format,
             constraints=q.constraints,
             sample_input=q.sample_input,
             sample_output=q.sample_output,
@@ -751,9 +1477,7 @@ def get_exam_question_assignments(
     db: Session = Depends(get_db)
 ):
     """Returns list of question assignments for each student in the exam."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -791,9 +1515,7 @@ def randomize_exam_question_assignments(
     Randomly assigns K questions to each enrolled student in the classroom
     with balanced distribution across the question pool.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -858,8 +1580,8 @@ def update_exam_question(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam or exam.teacher_id != current_user.id:
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     if exam.status not in ["draft", "scheduled"]:
@@ -875,6 +1597,8 @@ def update_exam_question(
     if not question:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Question not found")
 
+    if req.title is not None:
+        question.title = req.title.strip() or None
     if req.question_text is not None:
         question.question_text = req.question_text.strip()
     if req.question_type is not None:
@@ -893,6 +1617,10 @@ def update_exam_question(
         question.explanation = req.explanation
     if req.test_cases is not None:
         question.test_cases = req.test_cases
+    if req.input_format is not None:
+        question.input_format = req.input_format
+    if req.output_format is not None:
+        question.output_format = req.output_format
     if req.constraints is not None:
         question.constraints = req.constraints
     if req.sample_input is not None:
@@ -916,8 +1644,8 @@ def delete_exam_question(
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam or exam.teacher_id != current_user.id:
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     if exam.status not in ["draft", "scheduled"]:
@@ -950,8 +1678,8 @@ def import_questions_json(
     Validates and optionally imports a JSON question dataset into an exam.
     Supports preview/dry_run mode before actual persistence.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam or exam.teacher_id != current_user.id:
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     if not preview and exam.status not in ["draft", "scheduled"]:
@@ -983,6 +1711,7 @@ def import_questions_json(
             errors.append({"index": idx, "message": f"{prefix}: Question must be an object."})
             continue
 
+        q_title = str(q.get("title") or "").strip() or None
         q_text = str(q.get("question_text") or q.get("question") or q.get("title") or "").strip()
         q_type = str(q.get("question_type") or q.get("type") or "mcq").strip().lower()
         options = q.get("options") if isinstance(q.get("options"), list) else []
@@ -998,6 +1727,8 @@ def import_questions_json(
         allowed_langs = [str(l).strip().lower() for l in raw_langs] if isinstance(raw_langs, list) and raw_langs else ["c", "cpp", "java", "python"]
         raw_starter = q.get("starter_code") if q.get("starter_code") is not None else q.get("starterCode")
         starter_code = raw_starter if isinstance(raw_starter, dict) else {}
+        input_fmt = q.get("input_format") if q.get("input_format") is not None else q.get("inputFormat")
+        output_fmt = q.get("output_format") if q.get("output_format") is not None else q.get("outputFormat")
         sample_in = q.get("sample_input") if q.get("sample_input") is not None else q.get("sampleInput")
         sample_out = q.get("sample_output") if q.get("sample_output") is not None else q.get("sampleOutput")
 
@@ -1054,6 +1785,7 @@ def import_questions_json(
             errors.append({"index": idx, "message": f"{prefix}: " + "; ".join(q_errs)})
         else:
             valid_questions.append({
+                "title": q_title,
                 "question_text": q_text,
                 "question_type": q_type,
                 "options": options,
@@ -1062,6 +1794,8 @@ def import_questions_json(
                 "marks": marks,
                 "explanation": str(explanation).strip() if explanation else None,
                 "test_cases": normalized_tcs,
+                "input_format": input_fmt,
+                "output_format": output_fmt,
                 "constraints": q.get("constraints"),
                 "sample_input": sample_in,
                 "sample_output": sample_out,
@@ -1092,6 +1826,7 @@ def import_questions_json(
     for item in valid_questions:
         q_obj = ExamQuestion(
             exam_id=exam_id,
+            title=item.get("title"),
             question_text=item["question_text"],
             question_type=item["question_type"],
             options=item["options"],
@@ -1101,6 +1836,8 @@ def import_questions_json(
             order_num=next_order,
             explanation=item["explanation"],
             test_cases=item["test_cases"],
+            input_format=item.get("input_format"),
+            output_format=item.get("output_format"),
             constraints=item["constraints"],
             sample_input=item["sample_input"],
             sample_output=item["sample_output"],
@@ -1132,8 +1869,8 @@ def export_questions_json(
     db: Session = Depends(get_db)
 ):
     """Exports all exam questions in standard JSON dataset format."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam or exam.teacher_id != current_user.id:
+    exam = _get_exam_or_404(db, exam_id)
+    if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
     questions = db.query(ExamQuestion).filter(ExamQuestion.exam_id == exam_id).order_by(ExamQuestion.order_num).all()
@@ -1142,6 +1879,7 @@ def export_questions_json(
         q_data.append({
             "order_num": q.order_num,
             "question_type": q.question_type or "mcq",
+            "title": q.title,
             "question_text": q.question_text,
             "options": q.options or [],
             "correct_option_index": q.correct_option_index,
@@ -1149,6 +1887,8 @@ def export_questions_json(
             "marks": q.marks,
             "explanation": q.explanation,
             "test_cases": q.test_cases or [],
+            "input_format": q.input_format,
+            "output_format": q.output_format,
             "constraints": q.constraints,
             "sample_input": q.sample_input,
             "sample_output": q.sample_output,
@@ -1175,9 +1915,7 @@ def import_questions_from_bank(
     db: Session = Depends(get_db)
 ):
     """Imports selected items from teacher's Question Banks into the exam."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -1236,9 +1974,7 @@ def create_exam_snapshot(
     db: Session = Depends(get_db)
 ):
     """Creates or refreshes an immutable question snapshot for the exam."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -1285,26 +2021,27 @@ def get_exam_snapshot(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if current_user.role == "teacher":
         if exam.teacher_id != current_user.id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
     else:
-        enrollment = db.query(ClassroomEnrollment).filter(
-            ClassroomEnrollment.classroom_id == exam.classroom_id,
-            ClassroomEnrollment.student_id == current_user.id
-        ).first()
-        if not enrollment:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not enrolled in this examination classroom")
+        if exam.status == "draft":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Examination has not been published yet")
+        results_published = bool(getattr(exam, "is_results_published", False))
+        if exam.status == "ended" and not results_published:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="The teacher has ended this examination. Your examination session has been closed.",
+            )
+        _require_student_exam_participation(db, exam, current_user.id, allow_submitted_view=results_published)
 
     snap = db.query(ExamQuestionSnapshot).filter(ExamQuestionSnapshot.exam_id == exam_id).first()
     if not snap:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam snapshot not created yet")
 
-    if current_user.role != "teacher" and exam.status != "ended":
+    if current_user.role != "teacher" and not getattr(exam, "is_results_published", False):
         sanitized_data = []
         for sq in (snap.snapshot_data or []):
             sq_copy = {
@@ -1337,12 +2074,12 @@ def save_student_answer(
     if current_user.role != "student":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only students can save answers")
 
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if exam.status != "active":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot save answer: Exam status is '{exam.status}'")
+
+    _require_student_exam_participation(db, exam, current_user.id)
 
     submission = db.query(ExamSubmission).filter(
         ExamSubmission.exam_id == exam_id,
@@ -1406,6 +2143,10 @@ def get_student_answers(
     if current_user.role != "student":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Students only")
 
+    exam = _get_exam_or_404(db, exam_id)
+
+    _require_student_exam_participation(db, exam, current_user.id, allow_submitted_view=True)
+
     return db.query(StudentAnswer).filter(
         StudentAnswer.exam_id == exam_id,
         StudentAnswer.student_id == current_user.id
@@ -1423,15 +2164,15 @@ def evaluate_student_code(
     Executes student programming solution in the sandboxed compiler environment.
     Runs against custom input or validates against problem test cases with instant feedback.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if current_user.role != "student":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Students only")
 
     if exam.status != "active":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Cannot execute code: Exam status is '{exam.status}'")
+
+    _require_student_exam_participation(db, exam, current_user.id)
 
     question = db.query(ExamQuestion).filter(
         ExamQuestion.id == req.question_id,
@@ -1457,104 +2198,21 @@ def evaluate_student_code(
             test_cases=[]
         )
 
-    test_cases = question.test_cases or []
-    if not test_cases:
-        default_in = question.sample_input or ""
-        exec_res = execute_code(
-            language=req.language,
-            code=req.code,
-            stdin=default_in,
-            timeout_seconds=5.0
-        )
-        is_succ = (exec_res.get("status") == "success")
-        return EvaluateCodeResponse(
-            status=exec_res.get("status", "success"),
-            stdout=exec_res.get("stdout", ""),
-            stderr=exec_res.get("stderr", "") or exec_res.get("compilation_error", ""),
-            execution_time_ms=exec_res.get("execution_time_ms", 0.0),
-            total_test_cases=1,
-            passed_test_cases=1 if is_succ else 0,
-            test_cases=[{
-                "index": 1,
-                "is_hidden": False,
-                "passed": is_succ,
-                "input": default_in,
-                "expected_output": question.sample_output or "",
-                "actual_output": exec_res.get("stdout", "").strip(),
-                "execution_time_ms": exec_res.get("execution_time_ms", 0.0)
-            }],
-            passed=is_succ,
-            test_cases_total=1,
-            test_cases_passed=1 if is_succ else 0,
-            marks_awarded=float(question.marks or 1) if is_succ else 0.0,
-            marks_total=float(question.marks or 1)
-        )
-
-    results = []
-    passed_count = 0
-    overall_status = "success"
-
-    for idx, tc in enumerate(test_cases, start=1):
-        tc_in = tc.get("input", "")
-        tc_expected = (tc.get("expected_output") or "").strip()
-        is_hidden = bool(tc.get("is_hidden", False))
-
-        tc_res = execute_code(
-            language=req.language,
-            code=req.code,
-            stdin=tc_in,
-            timeout_seconds=5.0
-        )
-
-        tc_out = (tc_res.get("stdout") or "").strip()
-        tc_status = tc_res.get("status", "success")
-
-        norm_actual = "\n".join(line.rstrip() for line in tc_out.splitlines()).strip()
-        norm_expected = "\n".join(line.rstrip() for line in tc_expected.splitlines()).strip()
-
-        passed = (tc_status == "success" and norm_actual == norm_expected)
-        if passed:
-            passed_count += 1
-        elif overall_status == "success":
-            overall_status = tc_status if tc_status != "success" else "failed"
-
-        item = {
-            "index": idx,
-            "is_hidden": is_hidden,
-            "passed": passed,
-            "status": "passed" if passed else (tc_status if tc_status != "success" else "wrong_answer"),
-            "execution_time_ms": tc_res.get("execution_time_ms", 0.0)
-        }
-        if not is_hidden:
-            item["input"] = tc_in
-            item["expected_output"] = tc_expected
-            item["actual_output"] = tc_out
-        else:
-            item["input"] = "[HIDDEN TEST CASE]"
-            item["expected_output"] = "[HIDDEN TEST CASE]"
-            item["actual_output"] = "[PASSED]" if passed else "[OUTPUT SECURED]"
-
-        results.append(item)
-
-    total_count = len(test_cases)
-    is_all_passed = (passed_count == total_count and total_count > 0)
-    q_marks = float(question.marks or 1)
-    marks_awarded = round((float(passed_count) / float(total_count) * q_marks), 2) if total_count > 0 else 0.0
-
+    eval_res = _evaluate_coding_question(question, req.language, req.code, timeout_seconds=5.0)
     return EvaluateCodeResponse(
-        status=overall_status,
-        stdout="",
-        stderr="",
-        execution_time_ms=sum(r.get("execution_time_ms", 0.0) for r in results),
-        total_test_cases=total_count,
-        passed_test_cases=passed_count,
-        test_cases=results,
-        passed=is_all_passed,
-        test_cases_total=total_count,
-        test_cases_passed=passed_count,
-        marks_awarded=marks_awarded,
-        marks_total=q_marks,
-        results=results
+        status=eval_res["status"],
+        stdout=eval_res["stdout"],
+        stderr=eval_res["stderr"],
+        execution_time_ms=eval_res["execution_time_ms"],
+        total_test_cases=eval_res["total_test_cases"],
+        passed_test_cases=eval_res["passed_test_cases"],
+        test_cases=eval_res["test_cases"],
+        passed=eval_res["passed"],
+        test_cases_total=eval_res["total_test_cases"],
+        test_cases_passed=eval_res["passed_test_cases"],
+        marks_awarded=eval_res["marks_awarded"],
+        marks_total=eval_res["marks_total"],
+        results=eval_res["test_cases"]
     )
 
 
@@ -1569,12 +2227,12 @@ async def submit_exam(
     if current_user.role != "student":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only students can submit exams")
 
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if exam.status == "ended":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Examination has concluded; submissions closed")
+
+    participation = _require_student_exam_participation(db, exam, current_user.id)
 
     existing_sub = db.query(ExamSubmission).filter(
         ExamSubmission.exam_id == exam_id,
@@ -1589,12 +2247,15 @@ async def submit_exam(
     now = datetime.now(timezone.utc)
 
     if req.answers:
-        for a in req.answers:
-            ans_record = db.query(StudentAnswer).filter(
+        existing_ans_map = {
+            str(r.question_id): r
+            for r in db.query(StudentAnswer).filter(
                 StudentAnswer.exam_id == exam_id,
-                StudentAnswer.student_id == current_user.id,
-                StudentAnswer.question_id == a.question_id
-            ).first()
+                StudentAnswer.student_id == current_user.id
+            ).all()
+        }
+        for a in req.answers:
+            ans_record = existing_ans_map.get(str(a.question_id))
             if ans_record:
                 if a.selected_option_index is not None:
                     ans_record.selected_option_index = a.selected_option_index
@@ -1609,7 +2270,7 @@ async def submit_exam(
                     ans_record.code_language = a.language
                 ans_record.answered_at = now
             else:
-                db.add(StudentAnswer(
+                new_ans = StudentAnswer(
                     exam_id=exam_id,
                     student_id=current_user.id,
                     question_id=a.question_id,
@@ -1619,7 +2280,9 @@ async def submit_exam(
                     code_submission=a.code,
                     code_language=a.language,
                     answered_at=now
-                ))
+                )
+                db.add(new_ans)
+                existing_ans_map[str(a.question_id)] = new_ans
         db.commit()
 
     policy = exam.policy_config or {}
@@ -1673,48 +2336,31 @@ async def submit_exam(
         elif q_type == "coding":
             code = (ans.code_submission or ans.text_answer or "").strip()
             lang = ans.code_language or "python"
-            test_cases = q.test_cases or []
 
             if not code:
                 ans.is_correct = False
                 ans.marks_awarded = 0
                 ans.test_case_results = []
                 continue
-            if not test_cases:
-                ans.is_correct = True
-                ans.marks_awarded = q.marks
-                score += q.marks
-                ans.test_case_results = [{"index": 1, "passed": True}]
-                continue
 
-            passed_tc = 0
-            tc_results = []
-            for idx, tc in enumerate(test_cases, start=1):
-                tc_in = tc.get("input", "")
-                tc_exp = (tc.get("expected_output") or "").strip()
-                res = execute_code(lang, code, stdin=tc_in, timeout_seconds=5.0)
-                out = (res.get("stdout") or "").strip()
-                norm_act = "\n".join(line.rstrip() for line in out.splitlines()).strip()
-                norm_exp = "\n".join(line.rstrip() for line in tc_exp.splitlines()).strip()
-                passed = (res.get("status") == "success" and norm_act == norm_exp)
-                if passed:
-                    passed_tc += 1
-                tc_results.append({
-                    "index": idx,
-                    "passed": passed,
-                    "is_hidden": bool(tc.get("is_hidden", False)),
-                    "execution_time_ms": res.get("execution_time_ms", 0.0)
-                })
-            ans.test_case_results = tc_results
-            if passed_tc == len(test_cases):
-                ans.is_correct = True
-                ans.marks_awarded = q.marks
-                score += q.marks
-            else:
-                ans.is_correct = False
-                awarded = round((passed_tc / len(test_cases)) * q.marks)
-                ans.marks_awarded = awarded
-                score += awarded
+            eval_res = _evaluate_coding_question(q, lang, code, timeout_seconds=5.0)
+            ans.test_case_results = [
+                {
+                    "index": tc_r["index"],
+                    "passed": tc_r["passed"],
+                    "status": tc_r["status"],
+                    "is_hidden": tc_r["is_hidden"],
+                    "marks": tc_r.get("marks", 1),
+                    "marks_awarded": tc_r.get("marks_awarded", 0),
+                    "execution_time_ms": tc_r.get("execution_time_ms", 0.0),
+                }
+                for tc_r in eval_res["test_cases"]
+            ]
+            awarded = int(round(eval_res["marks_awarded"]))
+            awarded = max(0, min(int(q.marks), awarded))
+            ans.is_correct = bool(eval_res["passed"])
+            ans.marks_awarded = awarded
+            score += awarded
             continue
 
         ans.is_correct = is_correct
@@ -1753,6 +2399,28 @@ async def submit_exam(
 
     for ans in student_answers:
         ans.submission_id = submission.id
+    if participation:
+        participation.status = "submitted"
+
+    # Immediately terminate student's proctoring media session & active device session upon submission
+    media_part = db.query(MediaSessionParticipant).filter(
+        MediaSessionParticipant.exam_id == exam_id,
+        MediaSessionParticipant.user_id == current_user.id
+    ).first()
+    if media_part:
+        media_part.is_sharing_screen = False
+        media_part.is_camera_on = False
+        media_part.is_camera_streaming = False
+        media_part.camera_status = "disabled"
+        media_part.connection_status = "disconnected"
+        media_part.left_at = now
+
+    db.query(DeviceSession).filter(
+        DeviceSession.session_id == str(exam_id),
+        DeviceSession.student_id == current_user.id,
+        DeviceSession.is_active.is_(True)
+    ).update({"is_active": False}, synchronize_session=False)
+
     db.commit()
 
     client_ip = request.client.host if request.client else None
@@ -1765,6 +2433,18 @@ async def submit_exam(
         details={"score": score, "total_marks": total_marks, "percentage": percentage}
     )
 
+    await ws_manager.send_to_teacher(exam.teacher_id, {
+        "type": "student_stream_state",
+        "exam_id": exam_id,
+        "student_id": current_user.id,
+        "student_name": current_user.full_name,
+        "is_sharing_screen": False,
+        "is_camera_on": False,
+        "is_camera_streaming": False,
+        "camera_status": "disabled",
+        "connection_status": "disconnected",
+        "timestamp": now.isoformat()
+    })
     await ws_manager.broadcast_to_teachers({
         "type": "student_submission",
         "exam_id": exam_id,
@@ -1796,34 +2476,43 @@ def get_exam_submissions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if current_user.role == "teacher":
         if exam.teacher_id != current_user.id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
-        subs = db.query(ExamSubmission).filter(ExamSubmission.exam_id == exam_id).all()
+        subs = (
+            db.query(ExamSubmission)
+            .options(joinedload(ExamSubmission.student), joinedload(ExamSubmission.answers).joinedload(StudentAnswer.question))
+            .filter(ExamSubmission.exam_id == exam_id)
+            .all()
+        )
+        all_assignments = (
+            db.query(StudentQuestionAssignment)
+            .options(joinedload(StudentQuestionAssignment.question))
+            .filter(StudentQuestionAssignment.exam_id == exam_id)
+            .all()
+        )
+        asg_by_student: Dict[str, List[ExamQuestion]] = {}
+        for a in all_assignments:
+            if a.question:
+                asg_by_student.setdefault(str(a.student_id), []).append(a.question)
+
         results = []
         for s in subs:
             resp = ExamSubmissionResponse.model_validate(s)
             resp.student_name = s.student.full_name if s.student else "Unknown Student"
             resp.is_passed = s.is_passed
 
-            assignments = db.query(StudentQuestionAssignment).filter(
-                StudentQuestionAssignment.exam_id == exam_id,
-                StudentQuestionAssignment.student_id == s.student_id
-            ).all()
-            if assignments:
-                assigned_qs = [a.question for a in assignments if a.question]
-                if assigned_qs:
-                    resp.assigned_question_id = assigned_qs[0].id
-                    if len(assigned_qs) == 1:
-                        resp.assigned_question_text = assigned_qs[0].question_text
-                        resp.assigned_question_type = assigned_qs[0].question_type
-                    else:
-                        resp.assigned_question_text = f"{len(assigned_qs)} Assigned Questions"
-                        resp.assigned_question_type = assigned_qs[0].question_type
+            assigned_qs = asg_by_student.get(str(s.student_id), [])
+            if assigned_qs:
+                resp.assigned_question_id = assigned_qs[0].id
+                if len(assigned_qs) == 1:
+                    resp.assigned_question_text = assigned_qs[0].question_text
+                    resp.assigned_question_type = assigned_qs[0].question_type
+                else:
+                    resp.assigned_question_text = f"{len(assigned_qs)} Assigned Questions"
+                    resp.assigned_question_type = assigned_qs[0].question_type
             elif s.answers and len(s.answers) > 0 and s.answers[0].question:
                 resp.assigned_question_id = s.answers[0].question_id
                 resp.assigned_question_text = s.answers[0].question.question_text
@@ -1861,9 +2550,7 @@ def get_submission_review(
     """
     Returns full question-by-question grading review of a candidate's submission.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     sub = db.query(ExamSubmission).filter(
         ExamSubmission.id == submission_id,
@@ -1959,9 +2646,7 @@ def grade_submission_answer(
     db: Session = Depends(get_db)
 ):
     """Manually grades a candidate's subjective or coding answer and recalculates total score."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -2029,16 +2714,15 @@ def grade_submission_answer(
 
 
 @router.post("/{exam_id}/publish-results", response_model=ExamResponse)
-def publish_exam_results(
+async def publish_exam_results(
     exam_id: str,
+    request: Request,
     req: PublishResultsRequest = Body(default=PublishResultsRequest()),
     current_user: User = Depends(require_teacher),
     db: Session = Depends(get_db)
 ):
-    """Publishes exam results and certificates to students, recomputing pass/fail status."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    """Publishes exam results and certificates to students, recomputing pass/fail status and sending real-time notifications."""
+    exam = _get_exam_or_404(db, exam_id)
     if exam.teacher_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
 
@@ -2047,11 +2731,43 @@ def publish_exam_results(
     exam.is_results_published = True
 
     subs = db.query(ExamSubmission).filter(ExamSubmission.exam_id == exam_id).all()
+    notify_student_ids = {str(sub.student_id) for sub in subs}
     for sub in subs:
         sub.is_passed = ((sub.percentage or 0) >= passing_pct)
 
+    for en_sid, in db.query(ClassroomEnrollment.student_id).filter(ClassroomEnrollment.classroom_id == exam.classroom_id).all():
+        notify_student_ids.add(str(en_sid))
+
+    for sid in notify_student_ids:
+        db.add(Notification(
+            user_id=sid,
+            title=f"Results Published: {exam.title}",
+            message=f"Final evaluation results for '{exam.title}' are now available.",
+            notification_type="results_published",
+        ))
+
     db.commit()
     db.refresh(exam)
+
+    client_ip = request.client.host if request.client else None
+    log_action(
+        db,
+        action="EXAM_RESULTS_PUBLISHED",
+        actor_user_id=current_user.id,
+        target_resource=exam.id,
+        ip_address=client_ip,
+        details={"passing_percentage": passing_pct, "submissions_notified": len(subs)},
+    )
+
+    pub_payload = {
+        "type": "exam_results_published",
+        "exam_id": exam.id,
+        "exam_title": exam.title,
+        "is_results_published": True,
+        "passing_percentage": passing_pct,
+    }
+    await ws_manager.broadcast_to_students(pub_payload)
+    await ws_manager.broadcast_to_teachers(pub_payload)
     return exam
 
 
@@ -2063,9 +2779,7 @@ def download_submission_pdf(
     db: Session = Depends(get_db)
 ):
     """Downloads certified academic result transcript PDF for a submission."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     sub = db.query(ExamSubmission).filter(
         ExamSubmission.id == submission_id,
@@ -2166,12 +2880,12 @@ async def record_tab_switch_event(
     if current_user.role != "student":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Students only")
 
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     if exam.status != "active":
         return {"status": "ignored", "message": f"Exam is '{exam.status}'"}
+
+    _require_student_exam_participation(db, exam, current_user.id)
 
     event_id = req.get("event_id") or secrets.token_hex(16)
     occurred_at_str = req.get("occurred_at")
@@ -2278,9 +2992,9 @@ async def request_exam_unlock(
     if current_user.role != "student":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only students can request unlock")
 
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
+
+    _require_student_exam_participation(db, exam, current_user.id)
 
     reason = req.get("reason", "Student requested re-admission after 3 tab switches.")
     tab_count = req.get("tab_switch_number", 3)
@@ -2328,9 +3042,7 @@ async def unlock_student_exam(
     if current_user.role not in ("teacher", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Instructor authorization required")
 
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
-    if not exam:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
+    exam = _get_exam_or_404(db, exam_id)
 
     target_student = db.query(User).filter(User.id == student_id).first()
     if not target_student:

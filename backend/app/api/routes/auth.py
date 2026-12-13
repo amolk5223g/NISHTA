@@ -7,7 +7,7 @@ from backend.app.core.security import (
     hash_password, verify_password, create_access_token, create_ws_ticket
 )
 from backend.app.core.dependencies import get_current_user
-from backend.app.models import User
+from backend.app.models import User, StudentProfile, TeacherProfile
 from backend.app.schemas import (
     UserRegisterRequest, UserLoginRequest, TokenResponse, UserResponse,
     WsTicketRequest, WsTicketResponse
@@ -47,9 +47,49 @@ def register(
         hashed_password=hash_password(req.password),
         full_name=req.full_name.strip(),
         role=assigned_role,
+        phone_number=req.phone_number.strip() if req.phone_number else None,
         is_active=True
     )
     db.add(new_user)
+    db.flush()
+
+    clean_phone = req.phone_number.strip() if req.phone_number and req.phone_number.strip() else None
+
+    if assigned_role == "student":
+        clean_usn = req.usn.strip().upper() if req.usn and req.usn.strip() else None
+        if clean_usn:
+            existing_usn = db.query(StudentProfile).filter(StudentProfile.usn == clean_usn).first()
+            if existing_usn:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="A student with this USN already exists"
+                )
+        db.add(StudentProfile(
+            user_id=new_user.id,
+            usn=clean_usn,
+            student_id_number=clean_usn or f"STU-{str(new_user.id)[:8].upper()}",
+            phone_number=clean_phone,
+            college_name=req.college_name.strip() if req.college_name else None,
+            department=req.department.strip() if req.department else None,
+            division=req.division.strip() if req.division else None,
+            semester=req.semester,
+        ))
+    elif assigned_role == "teacher":
+        clean_fid = req.faculty_id.strip().upper() if req.faculty_id and req.faculty_id.strip() else None
+        if clean_fid:
+            existing_fid = db.query(TeacherProfile).filter(TeacherProfile.faculty_id == clean_fid).first()
+            if existing_fid:
+                clean_fid = None
+        db.add(TeacherProfile(
+            user_id=new_user.id,
+            faculty_id=clean_fid,
+            phone_number=clean_phone,
+            college_name=req.college_name.strip() if req.college_name else None,
+            department=req.department.strip() if req.department else None,
+            designation=req.designation.strip() if req.designation else None,
+        ))
+
     db.commit()
     db.refresh(new_user)
 

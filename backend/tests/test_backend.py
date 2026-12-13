@@ -206,6 +206,11 @@ def test_11_exam_session_lifecycle(client, state):
     state["exam_id"] = exam["id"]
     state["exam_code"] = exam["exam_code"]
 
+    # Start exam
+    start_res = client.post(f"/api/v1/exams/{exam['id']}/start", headers=teacher_headers)
+    assert start_res.status_code == 200
+    assert start_res.json()["status"] == "active"
+
     # Student joins exam
     student_headers = {"Authorization": f"Bearer {state['student_token']}"}
     join_res = client.post(f"/api/v1/exams/{exam['id']}/join", json={
@@ -213,11 +218,6 @@ def test_11_exam_session_lifecycle(client, state):
         "device_id": state["device_id"]
     }, headers=student_headers)
     assert join_res.status_code == 200
-
-    # Start exam
-    start_res = client.post(f"/api/v1/exams/{exam['id']}/start", headers=teacher_headers)
-    assert start_res.status_code == 200
-    assert start_res.json()["status"] == "active"
 
     # Pause exam
     pause_res = client.post(f"/api/v1/exams/{exam['id']}/pause", headers=teacher_headers)
@@ -368,6 +368,7 @@ def test_17_exam_questions_crud(client, state):
     assert exam_res.status_code == 201
     quiz_id = exam_res.json()["id"]
     state["quiz_id"] = quiz_id
+    state["quiz_code"] = exam_res.json()["exam_code"]
 
     # 2. Teacher adds Question 1
     q1_res = client.post(f"/api/v1/exams/{quiz_id}/questions", json={
@@ -400,13 +401,9 @@ def test_17_exam_questions_crud(client, state):
     assert len(t_questions) == 2
     assert t_questions[0]["correct_option_index"] == 1
 
-    # 5. Student retrieves questions: correct_option_index MUST BE WITHHELD (None)
-    s_get = client.get(f"/api/v1/exams/{quiz_id}/questions", headers=student_headers)
-    assert s_get.status_code == 200
-    s_questions = s_get.json()
-    assert len(s_questions) == 2
-    assert s_questions[0]["correct_option_index"] is None
-    assert s_questions[1]["correct_option_index"] is None
+    # 5. Draft quiz questions must be blocked for students before exam start + access code verification
+    s_draft_get = client.get(f"/api/v1/exams/{quiz_id}/questions", headers=student_headers)
+    assert s_draft_get.status_code == 403
 
     # 6. Teacher updates Question 1
     up_res = client.put(f"/api/v1/exams/{quiz_id}/questions/{q1['id']}", json={
@@ -422,9 +419,24 @@ def test_18_student_answer_submission_and_auto_grading(client, state):
     student_headers = {"Authorization": f"Bearer {state['student_token']}"}
     quiz_id = state["quiz_id"]
 
-    # Start quiz
+    # Start quiz and verify student joins via exam access code before answering
     start_res = client.post(f"/api/v1/exams/{quiz_id}/start", headers=teacher_headers)
     assert start_res.status_code == 200
+
+    join_quiz_res = client.post(
+        f"/api/v1/exams/{quiz_id}/join",
+        json={"exam_code": state["quiz_code"]},
+        headers=student_headers,
+    )
+    assert join_quiz_res.status_code == 200
+
+    # Student retrieves sanitized questions: correct_option_index MUST BE WITHHELD (None)
+    s_get = client.get(f"/api/v1/exams/{quiz_id}/questions", headers=student_headers)
+    assert s_get.status_code == 200
+    s_questions = s_get.json()
+    assert len(s_questions) == 2
+    assert s_questions[0]["correct_option_index"] is None
+    assert s_questions[1]["correct_option_index"] is None
 
     # Student saves answer for Question 1 (Correct: option 1)
     ans1_res = client.post(f"/api/v1/exams/{quiz_id}/answers", json={

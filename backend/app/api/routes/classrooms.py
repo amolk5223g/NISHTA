@@ -1,14 +1,17 @@
 import secrets
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Dict
 from fastapi import APIRouter, Depends, HTTPException, status, Request
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
 from backend.app.core.database import get_db
 from backend.app.core.dependencies import get_current_user, require_teacher
+from backend.app.core.security import check_access_code_rate_limit, hash_access_code, verify_access_code
 from backend.app.models import User, Classroom, ClassroomEnrollment, Notification
 from backend.app.schemas import (
     ClassroomCreate, ClassroomResponse, ClassroomJoinRequest, EnrolledStudentResponse,
-    ClassroomAnnouncementCreate, ClassroomAnnouncementResponse
+    ClassroomAnnouncementCreate, ClassroomAnnouncementResponse, ClassroomJoinCodeStatusRequest
 )
 from backend.app.services.audit_service import log_action
 from backend.app.websocket.manager import ws_manager
@@ -38,6 +41,8 @@ def create_classroom(
         subject_code=req.subject_code.strip() if req.subject_code else None,
         description=req.description.strip() if req.description else None,
         join_code=join_code,
+        join_code_hash=hash_access_code(join_code),
+        is_join_code_enabled=True,
         is_archived=False
     )
     db.add(classroom)
@@ -70,21 +75,32 @@ def list_classrooms(
             Classroom.teacher_id == current_user.id,
             Classroom.is_archived == False
         ).all()
-        for c in classrooms:
-            count = db.query(ClassroomEnrollment).filter(ClassroomEnrollment.classroom_id == c.id).count()
-            cr = ClassroomResponse.model_validate(c)
-            cr.enrolled_count = count
-            results.append(cr)
     else:
-        # Enrolled classrooms for student
-        enrollments = db.query(ClassroomEnrollment).filter(ClassroomEnrollment.student_id == current_user.id).all()
-        for e in enrollments:
-            c = e.classroom
-            if not c.is_archived:
-                count = db.query(ClassroomEnrollment).filter(ClassroomEnrollment.classroom_id == c.id).count()
-                cr = ClassroomResponse.model_validate(c)
-                cr.enrolled_count = count
-                results.append(cr)
+        enrollments = (
+            db.query(ClassroomEnrollment)
+            .options(joinedload(ClassroomEnrollment.classroom))
+            .filter(ClassroomEnrollment.student_id == current_user.id)
+            .all()
+        )
+        classrooms = [e.classroom for e in enrollments if e.classroom and not e.classroom.is_archived]
+
+    classroom_ids = [c.id for c in classrooms]
+    counts_by_classroom: Dict[str, int] = {}
+    if classroom_ids:
+        rows = (
+            db.query(ClassroomEnrollment.classroom_id, func.count(ClassroomEnrollment.id))
+            .filter(ClassroomEnrollment.classroom_id.in_(classroom_ids))
+            .group_by(ClassroomEnrollment.classroom_id)
+            .all()
+        )
+        counts_by_classroom = {str(cid): int(cnt) for cid, cnt in rows}
+
+    for c in classrooms:
+        cr = ClassroomResponse.model_validate(c)
+        cr.enrolled_count = counts_by_classroom.get(str(c.id), 0)
+        if current_user.role != "teacher":
+            cr.join_code = "******"
+        results.append(cr)
     return results
 
 
@@ -132,12 +148,29 @@ def join_classroom(
             detail="Only students can enroll in classrooms"
         )
 
+    client_ip = request.client.host if request.client else "unknown"
+    if not check_access_code_rate_limit(f"classroom_join:{current_user.id}:{client_ip}"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many invalid classroom code attempts. Please wait a minute and try again."
+        )
+
     clean_code = req.join_code.strip().upper()
-    classroom = db.query(Classroom).filter(Classroom.join_code == clean_code).first()
-    if not classroom or classroom.is_archived:
+    code_hash = hash_access_code(clean_code)
+    classroom = db.query(Classroom).filter(Classroom.join_code_hash == code_hash).first()
+    if not classroom:
+        classroom = db.query(Classroom).filter(Classroom.join_code == clean_code).first()
+
+    if not classroom or classroom.is_archived or not verify_access_code(clean_code, classroom.join_code_hash, classroom.join_code):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Invalid or expired classroom join code"
+        )
+
+    if not getattr(classroom, "is_join_code_enabled", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Classroom join code is currently disabled by the instructor"
         )
 
     existing_enrollment = db.query(ClassroomEnrollment).filter(
@@ -155,21 +188,28 @@ def join_classroom(
         student_id=current_user.id
     )
     db.add(enrollment)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Student is already enrolled in this classroom"
+        )
 
-    client_ip = request.client.host if request.client else None
     log_action(
         db,
         action="STUDENT_ENROLLED",
         actor_user_id=current_user.id,
         target_resource=classroom.id,
         ip_address=client_ip,
-        details={"join_code": clean_code}
+        details={"classroom_title": classroom.title}
     )
 
     count = db.query(ClassroomEnrollment).filter(ClassroomEnrollment.classroom_id == classroom.id).count()
     cr = ClassroomResponse.model_validate(classroom)
     cr.enrolled_count = count
+    cr.join_code = "******"
     return cr
 
 
@@ -335,4 +375,76 @@ def leave_classroom(
     )
 
     return {"message": "Successfully left the classroom", "classroom_id": classroom_id}
+
+
+@router.post("/{classroom_id}/regenerate-code", response_model=ClassroomResponse)
+def regenerate_classroom_code(
+    classroom_id: str,
+    request: Request,
+    current_user: User = Depends(require_teacher),
+    db: Session = Depends(get_db)
+):
+    classroom = db.query(Classroom).filter(Classroom.id == classroom_id).first()
+    if not classroom:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found")
+    if classroom.teacher_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+
+    new_code = generate_join_code()
+    while db.query(Classroom).filter(Classroom.join_code == new_code).first():
+        new_code = generate_join_code()
+
+    classroom.join_code = new_code
+    classroom.join_code_hash = hash_access_code(new_code)
+    classroom.is_join_code_enabled = True
+    db.commit()
+    db.refresh(classroom)
+
+    client_ip = request.client.host if request.client else None
+    log_action(
+        db,
+        action="CLASSROOM_CODE_REGENERATED",
+        actor_user_id=current_user.id,
+        target_resource=classroom.id,
+        ip_address=client_ip,
+    )
+
+    count = db.query(ClassroomEnrollment).filter(ClassroomEnrollment.classroom_id == classroom.id).count()
+    cr = ClassroomResponse.model_validate(classroom)
+    cr.enrolled_count = count
+    return cr
+
+
+@router.patch("/{classroom_id}/join-code-status", response_model=ClassroomResponse)
+def toggle_classroom_join_code_status(
+    classroom_id: str,
+    req: ClassroomJoinCodeStatusRequest,
+    request: Request,
+    current_user: User = Depends(require_teacher),
+    db: Session = Depends(get_db)
+):
+    classroom = db.query(Classroom).filter(Classroom.id == classroom_id).first()
+    if not classroom:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found")
+    if classroom.teacher_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+
+    classroom.is_join_code_enabled = req.enabled
+    db.commit()
+    db.refresh(classroom)
+
+    client_ip = request.client.host if request.client else None
+    log_action(
+        db,
+        action="CLASSROOM_CODE_TOGGLED",
+        actor_user_id=current_user.id,
+        target_resource=classroom.id,
+        ip_address=client_ip,
+        details={"is_join_code_enabled": req.enabled},
+    )
+
+    count = db.query(ClassroomEnrollment).filter(ClassroomEnrollment.classroom_id == classroom.id).count()
+    cr = ClassroomResponse.model_validate(classroom)
+    cr.enrolled_count = count
+    return cr
 

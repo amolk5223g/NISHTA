@@ -18,13 +18,14 @@ import {
   Eye,
   Terminal,
   Shuffle,
+  Trash2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { toast } from "sonner";
 
 export const TeacherExams: React.FC = () => {
@@ -34,6 +35,8 @@ export const TeacherExams: React.FC = () => {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [examToDelete, setExamToDelete] = useState<ExamSession | null>(null);
+  const [deletingExam, setDeletingExam] = useState(false);
 
   const [examCategory, setExamCategory] = useState<"lab" | "theory">("theory");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "scheduled" | "ended">("all");
@@ -75,6 +78,17 @@ export const TeacherExams: React.FC = () => {
 
   useEffect(() => {
     loadData();
+    const handleWs = (ev: Event) => {
+      const msg = (ev as CustomEvent).detail;
+      if (!msg?.type) return;
+      if (msg.type === "exam_deleted" && msg.exam_id) {
+        setExams((prev) => prev.filter((item) => item.id !== msg.exam_id));
+      } else if (msg.type === "exam_state_changed" || msg.type === "exam_results_published" || msg.type === "student_submission") {
+        loadData();
+      }
+    };
+    window.addEventListener("satark-teacher-ws", handleWs);
+    return () => window.removeEventListener("satark-teacher-ws", handleWs);
   }, []);
 
   const handleCopy = (code: string, e: React.MouseEvent) => {
@@ -163,13 +177,28 @@ export const TeacherExams: React.FC = () => {
 
   const handleEnd = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!window.confirm("Are you sure you want to end this examination? This will finalize candidate submissions.")) return;
+    if (!window.confirm("Stop this examination now? All connected students will be disconnected and active sessions closed.")) return;
     try {
       await examsApi.end(id);
-      toast.success("Examination finalized and sealed.");
+      toast.success("Examination stopped and finalized.");
       loadData();
     } catch (err: any) {
-      toast.error(err.message || "Failed to end exam");
+      toast.error(err.message || "Failed to stop exam");
+    }
+  };
+
+  const handleConfirmDeleteExam = async () => {
+    if (!examToDelete) return;
+    setDeletingExam(true);
+    try {
+      const res = await examsApi.delete(examToDelete.id);
+      setExams((prev) => prev.filter((item) => item.id !== examToDelete.id));
+      toast.success(res.message || "Examination removed.");
+      setExamToDelete(null);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to delete examination");
+    } finally {
+      setDeletingExam(false);
     }
   };
 
@@ -228,6 +257,9 @@ export const TeacherExams: React.FC = () => {
           <DialogContent className="sm:max-w-lg rounded-3xl bg-white max-h-[90vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle className="text-lg font-bold text-slate-900">Configure Examination</DialogTitle>
+              <DialogDescription className="text-xs text-stone-500">
+                Choose assessment format, target classroom cohort, duration, PIN, and proctoring policies.
+              </DialogDescription>
             </DialogHeader>
             <form onSubmit={handleCreate} className="space-y-4 pt-2">
               <div>
@@ -562,14 +594,27 @@ export const TeacherExams: React.FC = () => {
                       )}
                     </div>
 
-                    <button
-                      onClick={(e) => handleCopy(ex.exam_code, e)}
-                      className="flex items-center gap-1 font-mono text-xs font-bold text-[#16A34A] bg-[#F0FDF4] px-2.5 py-0.5 rounded-lg hover:bg-emerald-100 transition-colors"
-                      title="Click to copy exam PIN"
-                    >
-                      <span>PIN: {ex.exam_code}</span>
-                      {copiedCode === ex.exam_code ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 opacity-60" />}
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={(e) => handleCopy(ex.exam_code, e)}
+                        className="flex items-center gap-1 font-mono text-xs font-bold text-[#16A34A] bg-[#F0FDF4] px-2.5 py-0.5 rounded-lg hover:bg-emerald-100 transition-colors"
+                        title="Click to copy exam PIN"
+                      >
+                        <span>PIN: {ex.exam_code}</span>
+                        {copiedCode === ex.exam_code ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 opacity-60" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExamToDelete(ex);
+                        }}
+                        className="p-1.5 rounded-lg text-stone-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                        title="Delete examination"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   <h3 className="text-base font-bold text-slate-900 mt-3 truncate">{ex.title}</h3>
@@ -622,7 +667,7 @@ export const TeacherExams: React.FC = () => {
                         onClick={(e) => handleEnd(ex.id, e)}
                         className="font-semibold gap-1 text-xs rounded-xl h-8 bg-rose-600 hover:bg-rose-700"
                       >
-                        <Square className="w-3 h-3" /> End
+                        <Square className="w-3 h-3" /> Stop Exam
                       </Button>
                     </>
                   )}
@@ -642,7 +687,7 @@ export const TeacherExams: React.FC = () => {
                         onClick={(e) => handleEnd(ex.id, e)}
                         className="font-semibold gap-1 text-xs rounded-xl h-8 bg-rose-600 hover:bg-rose-700"
                       >
-                        <Square className="w-3 h-3" /> End
+                        <Square className="w-3 h-3" /> Stop Exam
                       </Button>
                     </>
                   )}
@@ -666,6 +711,31 @@ export const TeacherExams: React.FC = () => {
           })}
         </div>
       )}
+
+      {/* Delete Exam Confirmation Modal */}
+      <Dialog open={!!examToDelete} onOpenChange={(open) => !open && setExamToDelete(null)}>
+        <DialogContent className="sm:max-w-md rounded-3xl bg-white">
+          <DialogHeader>
+            <DialogTitle className="text-base font-extrabold text-rose-700">Delete Examination?</DialogTitle>
+            <DialogDescription className="text-xs text-stone-500">
+              Remove &quot;{examToDelete?.title}&quot; from active examinations? If candidates already have submissions or results, the exam is safely archived to preserve academic records; otherwise it is permanently deleted.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 pt-2">
+            <Button variant="outline" onClick={() => setExamToDelete(null)} disabled={deletingExam} className="rounded-xl text-xs">
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={handleConfirmDeleteExam}
+              disabled={deletingExam}
+              className="rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700"
+            >
+              {deletingExam ? "Removing..." : "Confirm Delete"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

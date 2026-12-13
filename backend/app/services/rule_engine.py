@@ -1,6 +1,13 @@
+from datetime import timezone
 from typing import Optional
 from sqlalchemy.orm import Session
 from backend.app.models import ActivityEvent, Alert, Notification, ExamSession
+
+
+def _ensure_utc(dt):
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def evaluate_event_rules(db: Session, event: ActivityEvent) -> Optional[Alert]:
@@ -33,8 +40,8 @@ def evaluate_event_rules(db: Session, event: ActivityEvent) -> Optional[Alert]:
                 Alert.alert_type == event.event_type
             ).order_by(Alert.created_at.desc()).first()
 
-            if recent_alert:
-                delta_sec = (event.occurred_at - recent_alert.created_at).total_seconds()
+            if recent_alert and event.occurred_at and recent_alert.created_at:
+                delta_sec = (_ensure_utc(event.occurred_at) - _ensure_utc(recent_alert.created_at)).total_seconds()
                 if abs(delta_sec) < 5.0:
                     # Suppress rapid duplicate alerts within 5s grace window
                     return None

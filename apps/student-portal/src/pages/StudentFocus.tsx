@@ -111,15 +111,18 @@ export const StudentFocus: React.FC = () => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Refs for accurate intervals & tab-switch debouncing
+  // Refs for accurate intervals & tab-switch debouncing (prevents listener/interval churn)
   const lastTabSwitchMsRef = useRef<number>(0);
   const activeSessionRef = useRef<FocusSession | null>(null);
   const activeClassRef = useRef<FocusClass | null>(null);
+  const waitingClassRef = useRef<FocusClass | null>(null);
   const elapsedFocusRef = useRef<number>(0);
   const elapsedBreakRef = useRef<number>(0);
   const focusScoreRef = useRef<number>(100);
   const visionStatusRef = useRef<VisionPresenceStatus>("focused");
   const isPausedRef = useRef<boolean>(false);
+  const tabSwitchCountRef = useRef<number>(0);
+  const awayFromDeskCountRef = useRef<number>(0);
 
   useEffect(() => {
     activeSessionRef.current = activeSession;
@@ -127,6 +130,9 @@ export const StudentFocus: React.FC = () => {
   useEffect(() => {
     activeClassRef.current = activeClass;
   }, [activeClass]);
+  useEffect(() => {
+    waitingClassRef.current = waitingClass;
+  }, [waitingClass]);
   useEffect(() => {
     elapsedFocusRef.current = elapsedFocusSeconds;
   }, [elapsedFocusSeconds]);
@@ -142,6 +148,12 @@ export const StudentFocus: React.FC = () => {
   useEffect(() => {
     isPausedRef.current = isPaused;
   }, [isPaused]);
+  useEffect(() => {
+    tabSwitchCountRef.current = tabSwitchCount;
+  }, [tabSwitchCount]);
+  useEffect(() => {
+    awayFromDeskCountRef.current = awayFromDeskCount;
+  }, [awayFromDeskCount]);
 
   const activateSessionState = useCallback((sess: FocusSession, fc?: FocusClass | null) => {
     setActiveSession(sess);
@@ -203,7 +215,7 @@ export const StudentFocus: React.FC = () => {
     loadData();
   }, [loadData]);
 
-  // Listen for Teacher WebSocket Focus Class lifecycle pushes
+  // Listen for Teacher WebSocket Focus Class lifecycle pushes (uses refs -> no churn)
   useEffect(() => {
     const handleWsEvent = async (ev: Event) => {
       const msg = (ev as CustomEvent).detail;
@@ -214,7 +226,7 @@ export const StudentFocus: React.FC = () => {
           const classes = await focusApi.listClasses();
           setFocusClasses(classes);
 
-          const currentWait = waitingClass;
+          const currentWait = waitingClassRef.current;
           if (msg.type === "focus_class_started") {
             const startedTarget = classes.find(
               (c) => c.id === msg.focus_class_id && (c.my_participant_status === "active" || (currentWait && currentWait.id === c.id))
@@ -238,8 +250,8 @@ export const StudentFocus: React.FC = () => {
             goal: activeSessionRef.current.goal_title,
             focusMinutes: Math.max(1, Math.round(elapsedFocusRef.current / 60)),
             score: focusScoreRef.current,
-            tabSwitches: tabSwitchCount,
-            awayCount: awayFromDeskCount,
+            tabSwitches: tabSwitchCountRef.current,
+            awayCount: awayFromDeskCountRef.current,
           });
           setShowSummaryModal(true);
           setActiveSession(null);
@@ -252,19 +264,22 @@ export const StudentFocus: React.FC = () => {
 
     window.addEventListener("satark-student-ws", handleWsEvent);
     return () => window.removeEventListener("satark-student-ws", handleWsEvent);
-  }, [activateSessionState, loadData, waitingClass, tabSwitchCount, awayFromDeskCount]);
+  }, [activateSessionState, loadData]);
 
   // Poll Focus Classes while in Lobby / Setup so status changes apply reliably
+  const waitingClassId = waitingClass?.id;
+  const activeClassId = activeClass?.id;
+  const activeSessionId = activeSession?.id;
   useEffect(() => {
-    if (activeSession && !activeClass) return;
+    if (activeSessionId && !activeClassId) return;
 
     const poll = setInterval(async () => {
       try {
         const classes = await focusApi.listClasses();
         setFocusClasses(classes);
 
-        if (waitingClass) {
-          const updated = classes.find((c) => c.id === waitingClass.id);
+        if (waitingClassId) {
+          const updated = classes.find((c) => c.id === waitingClassId);
           if (updated && updated.status === "active") {
             const joined = await focusApi.joinClass(updated.id);
             const sessions = await focusApi.list();
@@ -281,15 +296,15 @@ export const StudentFocus: React.FC = () => {
           }
         }
 
-        if (activeClass && activeSessionRef.current) {
-          const updated = classes.find((c) => c.id === activeClass.id);
+        if (activeClassId && activeSessionRef.current) {
+          const updated = classes.find((c) => c.id === activeClassId);
           if (updated && updated.status === "ended") {
             setCompletedSummary({
               goal: activeSessionRef.current.goal_title,
               focusMinutes: Math.max(1, Math.round(elapsedFocusRef.current / 60)),
               score: focusScoreRef.current,
-              tabSwitches: tabSwitchCount,
-              awayCount: awayFromDeskCount,
+              tabSwitches: tabSwitchCountRef.current,
+              awayCount: awayFromDeskCountRef.current,
             });
             setShowSummaryModal(true);
             setActiveSession(null);
@@ -300,10 +315,10 @@ export const StudentFocus: React.FC = () => {
       } catch {
         // ignore transient poll errors
       }
-    }, waitingClass ? 3000 : 8000);
+    }, waitingClassId ? 3000 : 8000);
 
     return () => clearInterval(poll);
-  }, [waitingClass, activeClass, activeSession, activateSessionState, tabSwitchCount, awayFromDeskCount]);
+  }, [waitingClassId, activeClassId, activeSessionId, activateSessionState]);
 
   // Report distraction cleanly to backend (notifies Teacher immediately via WS + Notification + FocusClassAlert)
   const reportDistractionToServer = useCallback(
@@ -380,15 +395,17 @@ export const StudentFocus: React.FC = () => {
     };
   }, [activeSession, activeClass, isPaused, reportDistractionToServer]);
 
+  const handleCompleteSessionRef = useRef<() => Promise<void>>(async () => {});
+
   // Countdown Timer Loop
   useEffect(() => {
-    if (!activeSession) return;
+    if (!activeSessionId) return;
 
     const timer = setInterval(() => {
-      if (!isPaused) {
+      if (!isPausedRef.current) {
         setTimeRemainingSeconds((prev) => {
           if (prev <= 1) {
-            handleCompleteSession();
+            handleCompleteSessionRef.current();
             return 0;
           }
           return prev - 1;
@@ -400,7 +417,7 @@ export const StudentFocus: React.FC = () => {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [activeSession, isPaused]);
+  }, [activeSessionId]);
 
   // Periodic Presence Heartbeat to Backend -> Teacher Live Focus Roster
   useEffect(() => {
@@ -528,24 +545,31 @@ export const StudentFocus: React.FC = () => {
   };
 
   const handleCompleteSession = async () => {
-    if (!activeSession || stopping) return;
+    const sess = activeSessionRef.current;
+    if (!sess || stopping) return;
     setStopping(true);
 
     try {
-      const focusMins = Math.round(elapsedFocusSeconds / 60);
+      const elapsedSec = elapsedFocusRef.current;
+      const breakSec = elapsedBreakRef.current;
+      const scoreVal = focusScoreRef.current;
+      const tabVal = tabSwitchCountRef.current;
+      const awayVal = awayFromDeskCountRef.current;
+      const focusMins = Math.round(elapsedSec / 60);
+
       await focusApi.complete(
-        activeSession.id,
-        elapsedFocusSeconds,
-        elapsedBreakSeconds,
-        `Completed: Score ${focusScore}% | Tab Switches: ${tabSwitchCount} | Away from Desk: ${awayFromDeskCount}`
+        sess.id,
+        elapsedSec,
+        breakSec,
+        `Completed: Score ${scoreVal}% | Tab Switches: ${tabVal} | Away from Desk: ${awayVal}`
       );
 
       setCompletedSummary({
-        goal: activeSession.goal_title,
+        goal: sess.goal_title,
         focusMinutes: focusMins || 1,
-        score: focusScore,
-        tabSwitches: tabSwitchCount,
-        awayCount: awayFromDeskCount,
+        score: scoreVal,
+        tabSwitches: tabVal,
+        awayCount: awayVal,
       });
       setShowSummaryModal(true);
       setActiveSession(null);
@@ -559,6 +583,11 @@ export const StudentFocus: React.FC = () => {
       setStopping(false);
     }
   };
+  handleCompleteSessionRef.current = handleCompleteSession;
+
+  const handleDisableCamera = useCallback(() => {
+    setEnableCamera(false);
+  }, []);
 
   const handleVisionDistractionEvent = useCallback(
     (payload: FocusDistractionEventPayload) => {
@@ -800,7 +829,7 @@ export const StudentFocus: React.FC = () => {
                   audioAlertsEnabled={audioFeedback}
                   onDistractionEvent={handleVisionDistractionEvent}
                   onPresenceChange={handleVisionPresenceChange}
-                  onDisableCamera={activeClass?.require_camera ? undefined : () => setEnableCamera(false)}
+                  onDisableCamera={activeClass?.require_camera ? undefined : handleDisableCamera}
                 />
               ) : (
                 <div className="flex flex-col items-center justify-center p-8 text-center text-slate-500 space-y-3">

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { resolveApiAssetUrl } from "@satark/shared-api";
 import { useAuth } from "@/context/AuthContext";
 import { classroomsApi, Classroom } from "@/api/classrooms";
 import { examsApi, ExamSession } from "@/api/exams";
@@ -127,19 +128,57 @@ export const StudentDashboard: React.FC = () => {
     <div className="space-y-8 max-w-7xl mx-auto">
       {/* Welcome Banner */}
       <div className="glass-card p-6 md:p-8 flex flex-col md:flex-row md:items-center justify-between gap-6 border-l-4 border-l-emerald-500">
-        <div>
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-500 text-xs font-bold uppercase tracking-wider mb-2">
-            <Sparkles className="w-3.5 h-3.5" /> Student Workstation
+        <div className="flex items-start gap-4">
+          {resolveApiAssetUrl(user?.student_profile?.avatar_url) ? (
+            <img
+              src={resolveApiAssetUrl(user?.student_profile?.avatar_url)}
+              alt={user?.full_name || "Student"}
+              className="w-14 h-14 rounded-2xl object-cover border-2 border-emerald-500/30 shrink-0 hidden sm:block"
+            />
+          ) : (
+            <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 text-emerald-700 font-black text-lg hidden sm:flex items-center justify-center shrink-0">
+              {(user?.full_name || "ST")
+                .split(" ")
+                .map((n) => n[0])
+                .slice(0, 2)
+                .join("")
+                .toUpperCase()}
+            </div>
+          )}
+          <div>
+            <div className="flex flex-wrap items-center gap-2 mb-2">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 text-xs font-bold uppercase tracking-wider">
+                <Sparkles className="w-3.5 h-3.5" /> Student Workstation
+              </div>
+              {user?.student_profile?.usn && (
+                <Badge variant="outline" className="font-mono text-[11px] font-bold">
+                  USN: {user.student_profile.usn}
+                </Badge>
+              )}
+            </div>
+            <h1 className="text-2xl md:text-3xl font-bold text-foreground">
+              Welcome back, <span className="gradient-text">{user?.full_name}</span>
+            </h1>
+            <p className="text-sm text-muted-foreground mt-1 max-w-xl">
+              {[
+                user?.student_profile?.department,
+                user?.student_profile?.semester ? `Semester ${user.student_profile.semester}` : null,
+                user?.student_profile?.college_name,
+              ]
+                .filter(Boolean)
+                .join(" • ") || "Join courses, take proctored examinations, or lock into a deep Pomodoro study block."}
+            </p>
           </div>
-          <h1 className="text-2xl md:text-3xl font-bold text-foreground">
-            Welcome back, <span className="gradient-text">{user?.full_name}</span>
-          </h1>
-          <p className="text-sm text-muted-foreground mt-1 max-w-xl">
-            Join courses, take proctored examinations, or lock into a deep Pomodoro study block.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          <Button
+            onClick={() => navigate("/profile")}
+            variant="outline"
+            className="flex items-center gap-2 font-semibold text-xs"
+          >
+            My Profile
+          </Button>
           <Button
             onClick={handleOpenPairing}
             variant="outline"

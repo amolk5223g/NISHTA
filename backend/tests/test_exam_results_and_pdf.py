@@ -90,6 +90,14 @@ def test_exam_results_publishing_and_pdf():
     start_res = client.post(f"/api/v1/exams/{exam_id}/start", headers=t_headers)
     assert start_res.status_code == 200
 
+    # Student joins with teacher exam code
+    join_ex_res = client.post(
+        f"/api/v1/exams/{exam_id}/join",
+        headers=s_headers,
+        json={"exam_code": exam_code},
+    )
+    assert join_ex_res.status_code == 200
+
     # 7. Student Submits Exam
     sub_res = client.post(f"/api/v1/exams/{exam_id}/submit", headers=s_headers, json={
         "answers": [

@@ -184,13 +184,13 @@ def test_question_bank_and_canonical_json_lifecycle():
     assert snapshot["total_questions"] == 3
     assert snapshot["total_marks"] == 5
 
-    # 12. Student joins exam
-    exam_join = client.post(f"/api/v1/exams/{exam_id}/join", json={"exam_code": exam_code}, headers=s_headers)
-    assert exam_join.status_code == 200
-
-    # 13. Teacher starts exam
+    # 12. Teacher starts exam
     start_resp = client.post(f"/api/v1/exams/{exam_id}/start", headers=t_headers)
     assert start_resp.status_code == 200
+
+    # 13. Student joins exam using exam access code
+    exam_join = client.post(f"/api/v1/exams/{exam_id}/join", json={"exam_code": exam_code}, headers=s_headers)
+    assert exam_join.status_code == 200
 
     # 14. Verify student question response NEVER exposes correctOptionIndex
     student_q_resp = client.get(f"/api/v1/exams/{exam_id}/questions", headers=s_headers)

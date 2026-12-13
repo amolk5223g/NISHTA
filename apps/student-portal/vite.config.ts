@@ -22,7 +22,20 @@ export default defineConfig({
     },
   },
   server: {
+    host: true,
     port: 5173,
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-router-dom"],
+          "codemirror-vendor": ["@uiw/react-codemirror", "@codemirror/lang-python", "@codemirror/lang-cpp", "@codemirror/lang-java"],
+          "charts-vendor": ["recharts"],
+          "supabase-vendor": ["@supabase/supabase-js"],
+        },
+      },
+    },
   },
 });
 

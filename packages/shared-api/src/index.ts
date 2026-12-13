@@ -1,5 +1,6 @@
 export * from "./client";
 export * from "./auth";
+export * from "./profile";
 export * from "./classrooms";
 export * from "./exams";
 export * from "./devices";

@@ -46,6 +46,7 @@ export const StudentNotes: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
+  const [selectedSubject, setSelectedSubject] = useState("All");
 
   // Preview Modal
   const [previewNote, setPreviewNote] = useState<ClassNote | null>(null);
@@ -70,6 +71,7 @@ export const StudentNotes: React.FC = () => {
       const data = await notesApi.listStudentEnrolledNotes({
         search: searchQuery || undefined,
         category: selectedCategory !== "All" ? selectedCategory : undefined,
+        subject: selectedSubject !== "All" ? selectedSubject : undefined,
         classroom_id: selectedClassId !== "all" ? selectedClassId : undefined
       });
       setNotes(data);
@@ -82,7 +84,16 @@ export const StudentNotes: React.FC = () => {
 
   useEffect(() => {
     fetchNotes();
-  }, [selectedClassId, selectedCategory]);
+  }, [selectedClassId, selectedCategory, selectedSubject]);
+
+  const availableSubjects = Array.from(
+    new Set(
+      notes
+        .map((n) => n.subject)
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .concat(classes.map((c) => c.subject_code || "").filter(Boolean))
+    )
+  ).sort();
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,7 +139,7 @@ export const StudentNotes: React.FC = () => {
     if (cleanExt === ".txt") {
       return { icon: FileCode, bg: "bg-emerald-50 text-emerald-700 border-emerald-200", label: "TXT" };
     }
-    if ([".png", ".jpg", ".jpeg"].includes(cleanExt)) {
+    if ([".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(cleanExt)) {
       return { icon: ImageIcon, bg: "bg-purple-50 text-purple-700 border-purple-200", label: "IMG" };
     }
     return { icon: FileText, bg: "bg-stone-50 text-stone-700 border-stone-200", label: "DOC" };
@@ -209,29 +220,45 @@ export const StudentNotes: React.FC = () => {
         </div>
       )}
 
-      {/* Search & Category Filter Bar */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-        <form onSubmit={handleSearchSubmit} className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400" />
-          <Input
-            placeholder="Search by topic, keyword, or document name..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="pl-9 pr-8 h-10 rounded-2xl bg-white border-stone-200/80 text-xs shadow-xs"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery("");
-                setTimeout(fetchNotes, 0);
-              }}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </form>
+      {/* Search, Subject & Category Filter Bar */}
+      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
+          <form onSubmit={handleSearchSubmit} className="relative flex-1 max-w-md">
+            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400" />
+            <Input
+              placeholder="Search by title, topic, subject, or file name..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="pl-9 pr-8 h-10 rounded-2xl bg-white border-stone-200/80 text-xs shadow-xs"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery("");
+                  setTimeout(fetchNotes, 0);
+                }}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </form>
+
+          <select
+            value={selectedSubject}
+            onChange={(e) => setSelectedSubject(e.target.value)}
+            aria-label="Filter by subject"
+            className="h-10 rounded-2xl border border-stone-200/80 bg-white px-3 text-xs font-semibold text-slate-700 shadow-xs outline-none focus:ring-1 focus:ring-[#D97706]"
+          >
+            <option value="All">All Subjects</option>
+            {availableSubjects.map((sub) => (
+              <option key={sub} value={sub}>
+                {sub}
+              </option>
+            ))}
+          </select>
+        </div>
 
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
           {CATEGORIES.map((cat) => (
@@ -332,11 +359,25 @@ export const StudentNotes: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Title & Description */}
+                  {/* Title, Topic & Description */}
                   <div className="mt-3.5">
                     <h3 className="font-extrabold text-sm text-slate-900 group-hover:text-[#D97706] transition-colors line-clamp-1">
                       {note.title}
                     </h3>
+                    {(note.subject || note.topic) && (
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                        {note.subject && (
+                          <span className="text-[10px] font-semibold text-slate-700 bg-stone-100 px-2 py-0.5 rounded-md">
+                            {note.subject}
+                          </span>
+                        )}
+                        {note.topic && (
+                          <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                            Topic: {note.topic}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <p className="text-xs text-stone-500 mt-1 line-clamp-2 leading-relaxed">
                       {note.description || "Official class material published by instructor."}
                     </p>
@@ -345,14 +386,19 @@ export const StudentNotes: React.FC = () => {
 
                 {/* Bottom Metadata & Actions */}
                 <div className="mt-4 pt-3 border-t border-stone-100 space-y-3">
-                  <div className="flex items-center justify-between text-[11px] text-stone-400">
-                    <span className="flex items-center gap-1 font-mono">
+                  <div className="flex items-center justify-between text-[11px] text-stone-500">
+                    <span className="flex items-center gap-1 font-medium truncate max-w-[58%]">
+                      <GraduationCap className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                      {note.teacher_name || "Instructor"}
+                    </span>
+                    <span className="flex items-center gap-1 font-mono text-stone-400">
                       <Calendar className="w-3 h-3 text-stone-400" />
                       {new Date(note.created_at).toLocaleDateString()}
                     </span>
-                    <span className="font-mono text-stone-400 text-[10px]">
-                      {note.download_count} {note.download_count === 1 ? "download" : "downloads"}
-                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] text-stone-400 font-mono">
+                    <span className="truncate max-w-[65%]">{note.original_filename}</span>
+                    <span>{note.download_count} {note.download_count === 1 ? "download" : "downloads"}</span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 pt-1">

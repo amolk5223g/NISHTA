@@ -1,11 +1,11 @@
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from backend.app.core.database import get_db
 from backend.app.core.dependencies import get_current_user, require_teacher
 from backend.app.models import (
-    User, ClassroomEnrollment, ExamSession, DeviceSession, Device,
+    User, ClassroomEnrollment, ExamSession, ExamParticipation, DeviceSession, Device,
     Alert, ActivityEvent, ExamMediaSession, MediaShareRequest, MediaSessionParticipant, AuditLog,
     ExamSubmission
 )
@@ -47,7 +47,7 @@ def get_media_token(
     - Teachers receive room subscription permissions.
     - Students receive screen publication permissions (with subscription blocked).
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
 
@@ -68,9 +68,22 @@ def get_media_token(
         if not enrollment:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not enrolled in this classroom cohort")
 
-        # In production, check exam is active or scheduled
-        if exam.status not in ["active", "scheduled", "draft"]:
+        participation = db.query(ExamParticipation).filter(
+            ExamParticipation.exam_id == exam.id,
+            ExamParticipation.student_id == current_user.id
+        ).first()
+        if not participation:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access code verification required before starting proctoring media")
+
+        if exam.status not in ["active", "scheduled"]:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Exam media unavailable in '{exam.status}' status")
+
+        existing_sub = db.query(ExamSubmission).filter(
+            ExamSubmission.exam_id == exam.id,
+            ExamSubmission.student_id == current_user.id
+        ).first()
+        if existing_sub:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Examination already submitted; media stream closed.")
 
         can_pub = True
         can_sub = False  # Privacy: Students cannot subscribe to other students' screens
@@ -121,7 +134,7 @@ def get_monitoring_overview(
     Returns full multi-student live monitoring telemetry for the teacher live workspace.
     Includes connection status, device metadata, screen sharing state, and recent alerts.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
     if exam.teacher_id != current_user.id:
@@ -129,16 +142,26 @@ def get_monitoring_overview(
 
     media_session = get_or_create_exam_media_session(db, exam.id)
 
-    # All enrolled students
-    enrollments = db.query(ClassroomEnrollment).filter(
-        ClassroomEnrollment.classroom_id == exam.classroom_id
-    ).all()
+    # All enrolled students eager-loaded with student profile (avoids N+1 queries)
+    enrollments = (
+        db.query(ClassroomEnrollment)
+        .options(
+            joinedload(ClassroomEnrollment.student).joinedload(User.student_profile)
+        )
+        .filter(ClassroomEnrollment.classroom_id == exam.classroom_id)
+        .all()
+    )
 
     # Query device sessions for this exam
-    device_sessions = db.query(DeviceSession).filter(
-        DeviceSession.session_id == str(exam_id),
-        DeviceSession.is_active == True
-    ).all()
+    device_sessions = (
+        db.query(DeviceSession)
+        .options(joinedload(DeviceSession.device))
+        .filter(
+            DeviceSession.session_id == str(exam_id),
+            DeviceSession.is_active == True
+        )
+        .all()
+    )
     device_by_student = {str(ds.student_id): ds.device for ds in device_sessions if ds.device}
 
     # Query active media share requests
@@ -154,10 +177,31 @@ def get_monitoring_overview(
     participant_by_student = {str(p.user_id): p for p in participants}
 
     # Query alerts for this exam
-    alerts = db.query(Alert).filter(Alert.session_id == exam.id).all()
-    alerts_by_student = {}
+    alerts = db.query(Alert).filter(Alert.session_id == exam.id).order_by(Alert.created_at.asc()).all()
+    alerts_by_student: Dict[str, List[Alert]] = {}
     for a in alerts:
         alerts_by_student.setdefault(str(a.student_id), []).append(a)
+
+    # Batch query submissions & activity events for this exam (eliminates per-student N+1 queries)
+    submissions = db.query(ExamSubmission).filter(
+        ExamSubmission.exam_id == str(exam_id)
+    ).all()
+    submission_by_student = {str(s.student_id): s for s in submissions}
+
+    exam_events = (
+        db.query(ActivityEvent)
+        .filter(ActivityEvent.session_id == str(exam_id))
+        .order_by(ActivityEvent.occurred_at.desc())
+        .all()
+    )
+    last_event_by_student: Dict[str, ActivityEvent] = {}
+    tab_switch_count_by_student: Dict[str, int] = {}
+    for ev in exam_events:
+        sid = str(ev.student_id)
+        if sid not in last_event_by_student:
+            last_event_by_student[sid] = ev
+        if ev.event_type == "tab_switch":
+            tab_switch_count_by_student[sid] = tab_switch_count_by_student.get(sid, 0) + 1
 
     student_cards = []
     sharing_count = 0
@@ -175,7 +219,13 @@ def get_monitoring_overview(
         st_alerts = alerts_by_student.get(student_id_str, [])
 
         is_sharing = bool(part and part.is_sharing_screen)
-        is_camera = bool(part and (part.is_camera_on or getattr(part, 'is_camera_streaming', False)))
+        is_camera = bool(part and (part.is_camera_on or getattr(part, "is_camera_streaming", False)))
+        raw_cam_status = getattr(part, "camera_status", None) if part else None
+        if raw_cam_status in ("enabled", "disabled", "unavailable"):
+            camera_status = "enabled" if is_camera else raw_cam_status
+        else:
+            camera_status = "enabled" if is_camera else "disabled"
+
         if is_sharing or is_camera:
             sharing_count += 1
 
@@ -195,25 +245,16 @@ def get_monitoring_overview(
         elif is_camera:
             share_status = "camera_active"
 
-        # Latest activity event
-        last_event = db.query(ActivityEvent).filter(
-            ActivityEvent.student_id == student.id,
-            ActivityEvent.session_id == str(exam_id)
-        ).order_by(ActivityEvent.occurred_at.desc()).first()
+        last_event = last_event_by_student.get(student_id_str)
+        usn_val = student.student_profile.usn if student.student_profile else None
+        roll_num = (
+            usn_val
+            or (student.student_profile.student_id_number if student.student_profile else None)
+            or "N/A"
+        )
 
-        roll_num = student.student_profile.student_id_number if student.student_profile else "N/A"
-
-        # Tab-switch tracking and exam status
-        tab_switch_count = db.query(ActivityEvent).filter(
-            ActivityEvent.student_id == student.id,
-            ActivityEvent.session_id == str(exam_id),
-            ActivityEvent.event_type == "tab_switch"
-        ).count()
-
-        sub = db.query(ExamSubmission).filter(
-            ExamSubmission.student_id == student.id,
-            ExamSubmission.exam_id == str(exam_id)
-        ).first()
+        tab_switch_count = tab_switch_count_by_student.get(student_id_str, 0)
+        sub = submission_by_student.get(student_id_str)
 
         is_locked = (tab_switch_count >= 3) and (sub is None)
 
@@ -233,6 +274,7 @@ def get_monitoring_overview(
             "student_id": student.id,
             "student_name": student.full_name,
             "email": student.email,
+            "usn": usn_val,
             "roll_number": roll_num,
             "device_id": dev.id if dev else None,
             "device_hostname": dev.hostname if dev else None,
@@ -242,6 +284,7 @@ def get_monitoring_overview(
             "is_sharing_screen": is_sharing,
             "is_camera_on": is_camera,
             "is_camera_streaming": is_camera,
+            "camera_status": camera_status,
             "share_status": share_status,
             "alert_count": len(st_alerts),
             "unacknowledged_alerts": sum(1 for a in st_alerts if not a.is_acknowledged),
@@ -372,6 +415,13 @@ async def respond_to_share_request(
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
 
+    participation = db.query(ExamParticipation).filter(
+        ExamParticipation.exam_id == exam.id,
+        ExamParticipation.student_id == current_user.id
+    ).first()
+    if not participation:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access code verification required")
+
     approved = bool(payload.get("approved"))
     status_str = "approved" if approved else "rejected"
     now = datetime.now(timezone.utc)
@@ -430,42 +480,105 @@ async def update_stream_state(
     Student publishes live track status: 'sharing' or 'stopped'.
     Maintains server state and notifies teacher live grid immediately.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
 
-    is_sharing = bool(payload.get("is_sharing"))
-    is_camera = bool(payload.get("is_camera"))
-    now = datetime.now(timezone.utc)
+    if current_user.role == "student":
+        participation = db.query(ExamParticipation).filter(
+            ExamParticipation.exam_id == exam.id,
+            ExamParticipation.student_id == current_user.id
+        ).first()
+        if not participation:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access code verification required")
 
+    now = datetime.now(timezone.utc)
     participant = db.query(MediaSessionParticipant).filter(
         MediaSessionParticipant.exam_id == exam.id,
         MediaSessionParticipant.user_id == current_user.id
     ).first()
 
-    if not participant:
+    has_submitted = False
+    if current_user.role == "student":
+        has_submitted = bool(db.query(ExamSubmission.id).filter(
+            ExamSubmission.exam_id == exam.id,
+            ExamSubmission.student_id == current_user.id
+        ).first())
+
+    force_disconnected = (
+        payload.get("connection_status") == "disconnected"
+        or exam.status == "ended"
+        or has_submitted
+    )
+
+    raw_camera_status = str(payload.get("camera_status") or "").strip().lower()
+    if raw_camera_status not in ("enabled", "disabled", "unavailable"):
+        raw_camera_status = ""
+
+    if force_disconnected:
+        effective_sharing = False
+        effective_camera = False
+        effective_cam_status = "disabled"
+        if participant:
+            participant.is_sharing_screen = False
+            participant.is_camera_on = False
+            participant.is_camera_streaming = False
+            participant.camera_status = "disabled"
+            participant.connection_status = "disconnected"
+            participant.left_at = now
+        else:
+            participant = MediaSessionParticipant(
+                exam_id=exam.id,
+                user_id=current_user.id,
+                role=current_user.role,
+                is_sharing_screen=False,
+                is_camera_on=False,
+                is_camera_streaming=False,
+                camera_status="disabled",
+                connection_status="disconnected",
+                left_at=now,
+            )
+            db.add(participant)
+    elif not participant:
+        effective_sharing = bool(payload.get("is_sharing", False))
+        effective_camera = bool(payload.get("is_camera", payload.get("is_camera_streaming", False)))
+        effective_cam_status = raw_camera_status or ("enabled" if effective_camera else "disabled")
         participant = MediaSessionParticipant(
             exam_id=exam.id,
             user_id=current_user.id,
             role=current_user.role,
-            is_sharing_screen=is_sharing,
-            is_camera_on=is_camera,
-            connection_status="connected" if (is_sharing or is_camera) else "idle"
+            is_sharing_screen=effective_sharing,
+            is_camera_on=effective_camera,
+            is_camera_streaming=bool(payload.get("is_camera_streaming", effective_camera)),
+            camera_status=effective_cam_status,
+            connection_status="connected" if (effective_sharing or effective_camera or effective_cam_status == "unavailable") else "idle"
         )
-        if hasattr(participant, "is_camera_streaming"):
-            participant.is_camera_streaming = is_camera
         db.add(participant)
     else:
         if "is_sharing" in payload:
-            participant.is_sharing_screen = is_sharing
+            participant.is_sharing_screen = bool(payload.get("is_sharing"))
         if "is_camera" in payload or "is_camera_streaming" in payload:
-            participant.is_camera_on = is_camera
-            if hasattr(participant, "is_camera_streaming"):
-                participant.is_camera_streaming = is_camera
-        if not is_sharing and not is_camera:
-            participant.connection_status = "idle"
-        else:
+            cam_flag = bool(payload.get("is_camera", payload.get("is_camera_streaming", False)))
+            participant.is_camera_on = cam_flag
+            participant.is_camera_streaming = bool(payload.get("is_camera_streaming", cam_flag))
+            participant.camera_status = raw_camera_status or ("enabled" if cam_flag else "disabled")
+        elif raw_camera_status:
+            participant.camera_status = raw_camera_status
+            if raw_camera_status != "enabled":
+                participant.is_camera_on = False
+                participant.is_camera_streaming = False
+
+        effective_sharing = bool(participant.is_sharing_screen)
+        effective_camera = bool(participant.is_camera_on or participant.is_camera_streaming)
+        effective_cam_status = participant.camera_status or ("enabled" if effective_camera else "disabled")
+        if effective_sharing or effective_camera or payload.get("connection_status") == "connected":
             participant.connection_status = "connected"
+            participant.left_at = None
+        elif effective_cam_status == "unavailable":
+            participant.connection_status = "connected"
+            participant.left_at = None
+        else:
+            participant.connection_status = "idle"
 
     # Also update request record
     req_record = db.query(MediaShareRequest).filter(
@@ -473,7 +586,7 @@ async def update_stream_state(
         MediaShareRequest.student_id == current_user.id
     ).first()
     if req_record:
-        req_record.status = "sharing" if (is_sharing or is_camera) else "stopped"
+        req_record.status = "sharing" if (effective_sharing or effective_camera) else "stopped"
 
     db.commit()
 
@@ -483,13 +596,21 @@ async def update_stream_state(
         "exam_id": exam.id,
         "student_id": current_user.id,
         "student_name": current_user.full_name,
-        "is_sharing_screen": is_sharing,
-        "is_camera_on": is_camera,
-        "is_camera_streaming": is_camera,
+        "is_sharing_screen": effective_sharing,
+        "is_camera_on": effective_camera,
+        "is_camera_streaming": bool(participant.is_camera_streaming),
+        "camera_status": effective_cam_status,
+        "connection_status": participant.connection_status,
         "timestamp": now.isoformat()
     })
 
-    return {"is_sharing": is_sharing, "is_camera": is_camera, "student_id": current_user.id}
+    return {
+        "is_sharing": effective_sharing,
+        "is_camera": effective_camera,
+        "is_camera_streaming": bool(participant.is_camera_streaming),
+        "camera_status": effective_cam_status,
+        "student_id": current_user.id,
+    }
 
 
 @router.post("/{exam_id}/broadcast")

@@ -5,6 +5,7 @@ export interface StudentProfile {
   id?: string;
   usn?: string;
   student_id_number?: string;
+  phone_number?: string;
   college_name?: string;
   department?: string;
   branch_or_major?: string;
@@ -16,6 +17,7 @@ export interface StudentProfile {
 export interface TeacherProfile {
   id?: string;
   faculty_id?: string;
+  phone_number?: string;
   college_name?: string;
   department?: string;
   designation?: string;
@@ -27,11 +29,38 @@ export interface UserResponse {
   email: string;
   full_name: string;
   role: "teacher" | "student";
+  phone_number?: string;
   is_active: boolean;
   face_enrolled?: boolean;
   created_at: string;
   student_profile?: StudentProfile | null;
   teacher_profile?: TeacherProfile | null;
+}
+
+export interface StudentProfileUpdatePayload {
+  full_name?: string;
+  email?: string;
+  usn?: string;
+  phone_number?: string;
+  department?: string;
+  semester?: number;
+  division?: string;
+  college_name?: string;
+}
+
+export interface TeacherProfileUpdatePayload {
+  full_name?: string;
+  email?: string;
+  faculty_id?: string;
+  phone_number?: string;
+  department?: string;
+  designation?: string;
+  college_name?: string;
+}
+
+export interface PasswordChangePayload {
+  current_password: string;
+  new_password: string;
 }
 
 export interface TokenResponse {
@@ -48,6 +77,7 @@ export interface RegisterPayload {
   role?: "teacher" | "student";
   teacher_provisioning_key?: string;
   usn?: string;
+  phone_number?: string;
   college_name?: string;
   department?: string;
   division?: string;
@@ -76,6 +106,7 @@ export interface Classroom {
   subject_code?: string;
   description?: string;
   join_code: string;
+  is_join_code_enabled?: boolean;
   is_archived: boolean;
   created_at: string;
   enrolled_count?: number;
@@ -107,6 +138,8 @@ export interface Exam {
   title: string;
   description?: string;
   exam_code: string;
+  is_access_code_enabled?: boolean;
+  has_joined?: boolean | null;
   duration_minutes: number;
   scheduled_start: string;
   actual_start?: string;
@@ -133,6 +166,7 @@ export interface TestCase {
 export interface ExamQuestion {
   id: string;
   exam_id: string;
+  title?: string | null;
   question_text: string;
   question_type?: QuestionType;
   options: string[];
@@ -142,6 +176,8 @@ export interface ExamQuestion {
   correct_answers?: any[];
   explanation?: string | null;
   test_cases?: TestCase[];
+  input_format?: string | null;
+  output_format?: string | null;
   constraints?: string | null;
   sample_input?: string | null;
   sample_output?: string | null;
@@ -159,7 +195,7 @@ export interface ExamSubmission {
   total_score?: number | null;
   total_marks?: number | null;
   percentage?: number | null;
-  status: "in_progress" | "submitted" | "auto_graded" | "reviewed" | "graded";
+  status: "in_progress" | "submitted" | "auto_graded" | "reviewed" | "graded" | "terminated";
   is_passed?: boolean | null;
   tab_switch_count?: number;
   is_blocked?: boolean;
@@ -333,6 +369,7 @@ export interface ClassNote {
   title: string;
   description?: string | null;
   subject?: string | null;
+  topic?: string | null;
   category: string;
   original_filename: string;
   file_size_bytes: number;
@@ -351,6 +388,7 @@ export interface StudentMonitoringCard {
   student_id: string;
   student_name: string;
   email: string;
+  usn?: string | null;
   roll_number: string;
   device_id?: string | null;
   device_hostname?: string | null;
@@ -360,6 +398,7 @@ export interface StudentMonitoringCard {
   is_sharing_screen: boolean;
   is_camera_on: boolean;
   is_camera_streaming?: boolean;
+  camera_status?: "enabled" | "disabled" | "unavailable" | string;
   share_status: string;
   alert_count: number;
   unacknowledged_alerts: number;

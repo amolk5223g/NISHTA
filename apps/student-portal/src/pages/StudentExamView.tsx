@@ -24,11 +24,16 @@ import {
   CheckSquare,
   Square,
   FileText,
-  XCircle
+  XCircle,
+  Camera,
+  VideoOff,
+  Monitor,
+  KeyRound
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
@@ -42,6 +47,13 @@ import { toast } from "sonner";
 import { useRealtimeSocket } from "@/hooks/useRealtimeSocket";
 import { useWebRTCStream } from "@/hooks/useWebRTCStream";
 import { StudentScreenShareModal } from "@/components/webrtc/StudentScreenShareModal";
+
+const parseUtcDateMs = (iso?: string | null): number | null => {
+  if (!iso) return null;
+  const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : `${iso}Z`;
+  const ts = Date.parse(normalized);
+  return Number.isNaN(ts) ? null : ts;
+};
 
 interface AnswerState {
   selected_option_index?: number | null;
@@ -67,6 +79,10 @@ export const StudentExamView: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitDialogOpen, setSubmitDialogOpen] = useState(false);
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
+  const [requiresAccessCode, setRequiresAccessCode] = useState(false);
+  const [accessCodeInput, setAccessCodeInput] = useState("");
+  const [verifyingAccessCode, setVerifyingAccessCode] = useState(false);
+  const [teacherEndedExam, setTeacherEndedExam] = useState(false);
 
   // Tab-Switch 3-Strike Monitoring & Lockout State
   const [tabSwitchCount, setTabSwitchCount] = useState<number>(0);
@@ -89,12 +105,18 @@ export const StudentExamView: React.FC = () => {
         // ignore storage parse failure
       }
 
-      const [exmData, qData, ansData, subData] = await Promise.all([
+      const [exmData, subData] = await Promise.all([
         examsApi.get(effectiveExamId),
-        examsApi.getQuestions(effectiveExamId).catch(() => []),
-        examsApi.getAnswers(effectiveExamId).catch(() => []),
         examsApi.getSubmissions(effectiveExamId).catch(() => []),
       ]);
+
+      if (exmData.has_joined === false && (!subData || subData.length === 0)) {
+        setExam(exmData);
+        setRequiresAccessCode(true);
+        return;
+      }
+
+      setRequiresAccessCode(false);
 
       // Redirect Lab Exams directly to the dedicated IDE workspace when not yet submitted
       if (exmData.exam_type === "lab" && (!subData || subData.length === 0)) {
@@ -102,9 +124,29 @@ export const StudentExamView: React.FC = () => {
         return;
       }
 
+      if (exmData.status === "ended" && (!subData || subData.length === 0 || subData[0]?.status === "terminated") && !exmData.is_results_published) {
+        setExam(exmData);
+        if (subData && subData.length > 0) setSubmission(subData[0]);
+        setTeacherEndedExam(true);
+        setTimeLeftSeconds(0);
+        return;
+      }
+
+      const [qData, ansData] = await Promise.all([
+        examsApi.getQuestions(effectiveExamId).catch(() => []),
+        examsApi.getAnswers(effectiveExamId).catch(() => []),
+      ]);
+
       setExam(exmData);
       setQuestions(qData);
-      setTimeLeftSeconds(exmData.duration_minutes * 60);
+      const startMs = parseUtcDateMs(exmData.actual_start);
+      if (startMs !== null && exmData.status === "active") {
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+        const rem = Math.max(1, exmData.duration_minutes * 60 - elapsedSec);
+        setTimeLeftSeconds(rem);
+      } else {
+        setTimeLeftSeconds(exmData.duration_minutes * 60);
+      }
 
       const merged: Record<string, AnswerState> = { ...localDraft };
       ansData.forEach((a) => {
@@ -128,8 +170,8 @@ export const StudentExamView: React.FC = () => {
             .catch(() => {});
         }
       }
-    } catch {
-      toast.error("Failed to load examination workspace");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to load examination workspace");
       navigate("/exams");
     } finally {
       setLoading(false);
@@ -142,8 +184,16 @@ export const StudentExamView: React.FC = () => {
 
   const { lastMessage, send } = useRealtimeSocket({
     channel: "student",
+    enabled: !teacherEndedExam && !exam?.is_results_published,
     onMessage: (msg) => {
-      if (msg.type === "exam_time_granted" && msg.exam_id === effectiveExamId) {
+      if (msg.type === "exam_deleted" && msg.exam_id === effectiveExamId) {
+        cleanupStreamsRef.current();
+        toast.info(msg.message || "This examination has been deleted by the instructor.");
+        navigate("/exams", { replace: true });
+      } else if (msg.type === "exam_results_published" && msg.exam_id === effectiveExamId) {
+        toast.success(`Results Published for ${msg.exam_title || "Examination"}!`);
+        loadExamWorkspace();
+      } else if (msg.type === "exam_time_granted" && msg.exam_id === effectiveExamId) {
         const addedMins = msg.additional_minutes || 0;
         setTimeLeftSeconds((prev) => prev + addedMins * 60);
         toast.info(`Time Extended: Proctor granted +${addedMins} additional minutes!`);
@@ -156,7 +206,15 @@ export const StudentExamView: React.FC = () => {
           description: msg.message || "You may resume your assessment.",
         });
       } else if (msg.type === "exam_state_changed" && msg.exam_id === effectiveExamId) {
-        loadExamWorkspace();
+        if (msg.status === "ended" || msg.status === "concluded") {
+          cleanupStreamsRef.current();
+          setTimeLeftSeconds(0);
+          setTeacherEndedExam(true);
+          toast.warning("The teacher has ended this examination. Your examination session has been closed.");
+          loadExamWorkspace();
+        } else {
+          loadExamWorkspace();
+        }
       }
     },
   });
@@ -164,33 +222,83 @@ export const StudentExamView: React.FC = () => {
   const {
     incomingRequest,
     isSharing,
+    isCameraActive,
+    cameraStatus,
+    cameraError,
+    screenError,
+    cameraPreviewStream,
+    startCameraStream,
+    stopCameraShare,
+    startScreenShare,
     acceptScreenShare,
     rejectScreenShare,
     stopScreenShare,
+    cleanupStreams,
   } = useWebRTCStream({
     role: "student",
     sendMessage: send,
     lastMessage,
+    examId: effectiveExamId,
+    teacherId: exam?.teacher_id,
   });
 
+  const cleanupStreamsRef = useRef(cleanupStreams);
+  cleanupStreamsRef.current = cleanupStreams;
+  const [proctoringEntered, setProctoringEntered] = useState(false);
+  const hasRequestedMediaRef = useRef(false);
+
+  // Request webcam permission automatically before starting an active exam (never blocks if unavailable)
   useEffect(() => {
-    if (!exam || exam.status !== "active" || submission || isExamLocked) return;
+    if (
+      exam &&
+      !requiresAccessCode &&
+      exam.status === "active" &&
+      !submission &&
+      !isExamLocked &&
+      !hasRequestedMediaRef.current
+    ) {
+      hasRequestedMediaRef.current = true;
+      startCameraStream(exam.teacher_id, exam.id);
+    }
+  }, [exam, requiresAccessCode, submission, isExamLocked, startCameraStream]);
+
+  useEffect(() => {
+    if (!exam || requiresAccessCode || exam.status !== "active" || submission || isExamLocked || teacherEndedExam) return;
     const timer = setInterval(() => {
       setTimeLeftSeconds((prev) => {
         if (prev <= 1) {
           clearInterval(timer);
-          toast.warning("Time limit reached for this assessment.");
+          toast.warning("Time limit reached. Submitting assessment automatically...");
+          cleanupStreamsRef.current();
+          if (!isSubmitting) {
+            examsApi
+              .submitExam(effectiveExamId!, {
+                answers: Object.entries(answers).map(([qId, a]) => ({
+                  question_id: qId,
+                  selected_option_index: a.selected_option_index ?? null,
+                  selected_options: a.selected_options || [],
+                  text_answer: a.text_answer ?? null,
+                })),
+              })
+              .then((subRes) => {
+                localStorage.removeItem(storageKey);
+                cleanupStreamsRef.current();
+                setSubmission(subRes);
+                toast.success("Your examination has been automatically submitted.");
+              })
+              .catch(() => {});
+          }
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [exam, submission, isExamLocked]);
+  }, [exam, requiresAccessCode, submission, isExamLocked, teacherEndedExam]);
 
   // Tab-Switch Enforcement (2 warnings, 3rd locks exam)
   useEffect(() => {
-    if (!effectiveExamId || !exam || exam.status !== "active" || submission || isExamLocked) return;
+    if (!effectiveExamId || !exam || requiresAccessCode || exam.status !== "active" || submission || isExamLocked) return;
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === "hidden") {
@@ -200,7 +308,10 @@ export const StudentExamView: React.FC = () => {
           setTabSwitchCount((prev) => {
             const nextCount = prev + 1;
             const locked = nextCount >= 3;
-            const eventId = `tab_evt_${Math.random().toString(36).substring(2, 10)}_${now}`;
+            const eventId =
+              typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+                ? crypto.randomUUID()
+                : `tab_evt_${Math.random().toString(36).substring(2, 10)}_${now}`;
 
             if (locked) {
               setIsExamLocked(true);
@@ -321,6 +432,7 @@ export const StudentExamView: React.FC = () => {
       });
 
       localStorage.removeItem(storageKey);
+      cleanupStreams();
       setSubmission(subRes);
       setSubmitDialogOpen(false);
       toast.success("Examination submitted successfully!");
@@ -359,6 +471,23 @@ export const StudentExamView: React.FC = () => {
     return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   };
 
+  const handleVerifyAccessCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!effectiveExamId || !accessCodeInput.trim()) return;
+    setVerifyingAccessCode(true);
+    try {
+      await examsApi.join(effectiveExamId, accessCodeInput.trim().toUpperCase());
+      toast.success("Examination access code verified!");
+      setAccessCodeInput("");
+      setRequiresAccessCode(false);
+      await loadExamWorkspace();
+    } catch (err: any) {
+      toast.error(err?.message || "Invalid or disabled examination access code.");
+    } finally {
+      setVerifyingAccessCode(false);
+    }
+  };
+
   if (loading || !exam) {
     return (
       <div className="flex flex-col items-center justify-center min-h-[50vh] gap-3">
@@ -368,10 +497,91 @@ export const StudentExamView: React.FC = () => {
     );
   }
 
+  if (requiresAccessCode) {
+    return (
+      <div className="max-w-md mx-auto py-16 px-4">
+        <Card className="rounded-3xl border-stone-200 bg-white shadow-xl p-6 md:p-8 space-y-5 text-center">
+          <div className="w-14 h-14 rounded-2xl bg-[#FFF2E5] text-[#D97706] flex items-center justify-center mx-auto">
+            <KeyRound className="w-7 h-7" />
+          </div>
+          <div className="space-y-1">
+            <Badge variant="outline" className="text-[10px] font-bold bg-[#FFF2E5] text-[#D97706] border-amber-200">
+              Access Verification Required
+            </Badge>
+            <h1 className="text-xl font-extrabold text-slate-900">{exam.title}</h1>
+            <p className="text-xs text-stone-500">
+              Enter the teacher-provided examination PIN to unlock questions and begin proctoring.
+            </p>
+          </div>
+          <form onSubmit={handleVerifyAccessCode} className="space-y-4">
+            <Input
+              placeholder="ENTER EXAM PIN"
+              value={accessCodeInput}
+              onChange={(e) => setAccessCodeInput(e.target.value.toUpperCase())}
+              className="text-center font-mono text-lg font-bold tracking-widest uppercase h-11 rounded-xl"
+              maxLength={12}
+              required
+              autoFocus
+            />
+            <div className="flex gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => navigate("/exams")}
+                className="flex-1 rounded-xl text-xs"
+              >
+                Back to Exams
+              </Button>
+              <Button
+                type="submit"
+                disabled={verifyingAccessCode || !accessCodeInput.trim()}
+                className="flex-1 rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white font-bold text-xs"
+              >
+                {verifyingAccessCode ? <Loader2 className="w-4 h-4 animate-spin" /> : "Verify & Enter"}
+              </Button>
+            </div>
+          </form>
+        </Card>
+      </div>
+    );
+  }
+
   const totalQuestions = questions.length;
   const answeredCount = questions.filter(isQuestionAnswered).length;
   const unansweredCount = totalQuestions - answeredCount;
   const currentQ = questions[currentIdx];
+
+  // TEACHER TERMINATED / CLOSED SESSION SCREEN (cannot bypass via refresh/reopen)
+  if ((teacherEndedExam || (exam.status === "ended" && (!submission || submission.status === "terminated"))) && !exam.is_results_published) {
+    return (
+      <div className="min-h-screen bg-[#F6F5F2] flex items-center justify-center p-4">
+        <Card className="max-w-lg w-full rounded-3xl border-rose-200 bg-white shadow-xl text-center p-8 space-y-5 border-t-4 border-t-rose-500">
+          <div className="w-16 h-16 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center mx-auto">
+            <ShieldAlert className="w-8 h-8" />
+          </div>
+          <Badge variant="outline" className="text-[10px] font-bold uppercase bg-rose-50 text-rose-700 border-rose-200">
+            Examination Closed
+          </Badge>
+          <h1 className="text-xl font-extrabold text-slate-900">{exam.title}</h1>
+          <p className="text-sm text-stone-600 leading-relaxed">
+            The teacher has ended this examination. Your examination session has been closed.
+          </p>
+          <p className="text-xs text-stone-400">
+            Webcam, screen sharing, and answer editing have been disabled. Any saved responses have been preserved for teacher evaluation.
+          </p>
+          <Button
+            onClick={() => {
+              cleanupStreams();
+              navigate("/exams", { replace: true });
+            }}
+            className="w-full rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs h-10"
+          >
+            Return to Examinations
+          </Button>
+        </Card>
+      </div>
+    );
+  }
 
   // LOCKOUT OVERLAY
   if (isExamLocked && !submission) {
@@ -407,17 +617,177 @@ export const StudentExamView: React.FC = () => {
     );
   }
 
-  // SUBMITTED + PUBLISHED REVIEW VIEW
+  // PRE-EXAM WEBCAM & SCREEN PROCTORING SETUP (never blocks if camera is unavailable/denied)
+  if (exam.status === "active" && !submission && !proctoringEntered) {
+    return (
+      <div className="min-h-screen bg-[#F6F5F2] flex items-center justify-center p-4">
+        <Card className="w-full max-w-xl rounded-3xl border-stone-200/80 bg-white shadow-xl p-6 md:p-8 space-y-6">
+          <div className="text-center space-y-2">
+            <div className="w-14 h-14 rounded-2xl bg-[#FFF2E5] text-[#D97706] flex items-center justify-center mx-auto">
+              <Camera className="w-7 h-7" />
+            </div>
+            <Badge variant="outline" className="text-[10px] font-bold bg-[#FFF2E5] text-[#D97706] border-amber-200">
+              Live Proctoring Setup
+            </Badge>
+            <h1 className="text-xl font-extrabold text-slate-900">{exam.title}</h1>
+            <p className="text-xs text-stone-500 max-w-md mx-auto">
+              Before starting, your browser asks for webcam access for instructor monitoring. If camera permission is denied or unavailable, you may still take the exam.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="p-4 rounded-2xl border border-stone-200 bg-[#FAF9F6] space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                  {isCameraActive ? <Camera className="w-4 h-4 text-emerald-600" /> : <VideoOff className="w-4 h-4 text-stone-400" />}
+                  Webcam Status
+                </span>
+                <Badge
+                  variant="outline"
+                  className={
+                    isCameraActive
+                      ? "bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px]"
+                      : cameraStatus === "unavailable"
+                      ? "bg-amber-50 text-amber-700 border-amber-200 text-[10px]"
+                      : "bg-stone-100 text-stone-600 border-stone-200 text-[10px]"
+                  }
+                >
+                  {isCameraActive ? "Enabled" : cameraStatus === "unavailable" ? "Unavailable" : "Disabled"}
+                </Badge>
+              </div>
+              {cameraPreviewStream ? (
+                <video
+                  ref={(el) => {
+                    if (el && el.srcObject !== cameraPreviewStream) {
+                      el.srcObject = cameraPreviewStream;
+                      el.play().catch(() => {});
+                    }
+                  }}
+                  autoPlay
+                  playsInline
+                  muted
+                  className="w-full h-28 rounded-xl object-cover bg-black border border-stone-200"
+                />
+              ) : (
+                <p className="text-[11px] text-stone-500 leading-relaxed min-h-[44px]">
+                  {cameraError || "Click below to test and enable your webcam feed."}
+                </p>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => (isCameraActive ? stopCameraShare() : startCameraStream(exam.teacher_id, exam.id))}
+                className="w-full h-8 text-[11px] rounded-xl"
+              >
+                {isCameraActive ? "Disable Webcam" : "Enable / Retry Webcam"}
+              </Button>
+            </div>
+
+            <div className="p-4 rounded-2xl border border-stone-200 bg-[#FAF9F6] space-y-2.5 flex flex-col justify-between">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                    <Monitor className={`w-4 h-4 ${isSharing ? "text-emerald-600" : "text-stone-400"}`} />
+                    Screen Share
+                  </span>
+                  <Badge
+                    variant="outline"
+                    className={
+                      isSharing
+                        ? "bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px]"
+                        : "bg-stone-100 text-stone-600 border-stone-200 text-[10px]"
+                    }
+                  >
+                    {isSharing ? "Sharing" : "Optional"}
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-stone-500 leading-relaxed">
+                  {screenError || "Share your screen directly with the instructor dashboard when requested or preemptively."}
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={async () => {
+                  try {
+                    if (isSharing) {
+                      await stopScreenShare();
+                    } else {
+                      await startScreenShare(exam.teacher_id, exam.id);
+                      toast.success("Screen sharing active");
+                    }
+                  } catch (err: any) {
+                    toast.error(err?.message || "Failed to share screen");
+                  }
+                }}
+                className="w-full h-8 text-[11px] rounded-xl"
+              >
+                {isSharing ? "Stop Screen Share" : "Share Screen Now"}
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-center gap-2.5 pt-1">
+            <Button
+              variant="outline"
+              onClick={() => {
+                cleanupStreams();
+                navigate("/exams");
+              }}
+              className="w-full sm:w-auto rounded-xl text-xs"
+            >
+              <ArrowLeft className="w-3.5 h-3.5 mr-1" /> Back to Exams
+            </Button>
+            <Button
+              onClick={() => setProctoringEntered(true)}
+              className="w-full flex-1 h-10 rounded-xl bg-[#D97706] hover:bg-[#B45309] text-white font-bold text-xs"
+            >
+              Enter Examination Room
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+
+  // SUBMITTED WAITING SCREEN OR PUBLISHED RESULTS VIEW
   if (submission) {
+    const resultsPublished = Boolean(exam.is_results_published);
     return (
       <div className="max-w-4xl mx-auto space-y-6 py-8 px-4">
-        <Card className="rounded-3xl border-stone-200/80 bg-white shadow-sm p-8 border-t-4 border-t-emerald-500 text-center space-y-4">
-          <div className="p-4 w-fit mx-auto rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200">
-            <CheckCircle2 className="w-10 h-10" />
+        <Card
+          className={`rounded-3xl border-stone-200/80 bg-white shadow-sm p-8 border-t-4 ${
+            resultsPublished ? "border-t-emerald-500" : "border-t-amber-500"
+          } text-center space-y-4`}
+        >
+          <div
+            className={`p-4 w-fit mx-auto rounded-2xl border ${
+              resultsPublished
+                ? "bg-emerald-50 text-emerald-600 border-emerald-200"
+                : "bg-amber-50 text-amber-600 border-amber-200"
+            }`}
+          >
+            {resultsPublished ? <CheckCircle2 className="w-10 h-10" /> : <Clock className="w-10 h-10" />}
           </div>
-          <h1 className="text-2xl font-extrabold text-slate-900">Examination Submitted Successfully</h1>
-          <p className="text-xs text-stone-500 max-w-md mx-auto">
-            Your candidate assessment has been recorded and sealed.
+          <Badge
+            variant="outline"
+            className={`text-[11px] font-bold px-3 py-0.5 ${
+              resultsPublished
+                ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                : "bg-amber-50 text-amber-800 border-amber-200"
+            }`}
+          >
+            {resultsPublished ? "Results Published" : "Submitted – Results Pending"}
+          </Badge>
+          <h1 className="text-2xl font-extrabold text-slate-900">
+            {resultsPublished ? "Examination Results Published" : "Examination Submitted Successfully"}
+          </h1>
+          <p className="text-sm text-stone-600 max-w-md mx-auto leading-relaxed">
+            {resultsPublished
+              ? "Your instructor has published the evaluated results and scorecard for this assessment."
+              : "Your examination has been submitted successfully. Please wait while your teacher evaluates and publishes the results."}
           </p>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 max-w-2xl mx-auto p-4 rounded-2xl bg-[#FAF9F6] border border-stone-200/80 text-left text-xs">
@@ -427,16 +797,23 @@ export const StudentExamView: React.FC = () => {
             </div>
             <div>
               <span className="text-stone-400 block">Status</span>
-              <Badge variant="outline" className="text-[10px] uppercase font-bold text-emerald-700 bg-emerald-50 border-emerald-200 mt-0.5">
-                {submission.status}
+              <Badge
+                variant="outline"
+                className={`text-[10px] font-bold mt-0.5 ${
+                  resultsPublished
+                    ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+                    : "text-amber-800 bg-amber-50 border-amber-200"
+                }`}
+              >
+                {resultsPublished ? "Evaluated" : "Submitted – Results Pending"}
               </Badge>
             </div>
             <div>
-              <span className="text-stone-400 block">Score</span>
+              <span className="text-stone-400 block">{resultsPublished ? "Final Score" : "Evaluation"}</span>
               <span className="font-bold text-slate-900">
-                {exam.is_results_published || submissionReview
+                {resultsPublished
                   ? `${submissionReview?.score ?? submission.score ?? 0} / ${submissionReview?.total_marks ?? submission.total_marks ?? 0} (${submissionReview?.percentage ?? submission.percentage ?? 0}%)`
-                  : "Pending Publication"}
+                  : "Awaiting Publication"}
               </span>
             </div>
             <div>
@@ -513,17 +890,57 @@ export const StudentExamView: React.FC = () => {
   return (
     <div className="min-h-screen bg-[#F6F5F2] p-4 md:p-8">
       <div className="space-y-6 max-w-5xl mx-auto">
-        <div className="flex items-center justify-between">
-          <Button variant="outline" size="sm" onClick={() => navigate("/exams")} className="rounded-xl bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Button variant="outline" size="sm" onClick={() => { cleanupStreams(); navigate("/exams"); }} className="rounded-xl bg-white">
             <ArrowLeft className="w-4 h-4 mr-1" /> Exit Exam Room
           </Button>
 
-          <div className="px-4 py-2 rounded-2xl bg-white border border-stone-200/80 flex items-center gap-2 shadow-xs">
-            <Clock className="w-4 h-4 text-[#D97706]" />
-            <span className="text-xs text-stone-500 font-medium">Time Remaining:</span>
-            <span className="font-mono text-base font-extrabold text-[#D97706] tracking-wider">
-              {formatTimer(timeLeftSeconds)}
-            </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => (isCameraActive ? stopCameraShare() : startCameraStream(exam.teacher_id, exam.id))}
+              title={cameraError || "Toggle webcam proctoring"}
+              className={`rounded-xl text-xs gap-1.5 bg-white ${
+                isCameraActive
+                  ? "border-emerald-300 text-emerald-700"
+                  : cameraStatus === "unavailable"
+                  ? "border-amber-300 text-amber-700"
+                  : "border-stone-200 text-stone-600"
+              }`}
+            >
+              {isCameraActive ? <Camera className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
+              {isCameraActive ? "Camera Live" : cameraStatus === "unavailable" ? "Cam Unavailable" : "Enable Camera"}
+            </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={async () => {
+                try {
+                  if (isSharing) await stopScreenShare();
+                  else await startScreenShare(exam.teacher_id, exam.id);
+                } catch (err: any) {
+                  toast.error(err?.message || "Failed to share screen");
+                }
+              }}
+              className={`rounded-xl text-xs gap-1.5 bg-white ${
+                isSharing ? "border-emerald-300 text-emerald-700" : "border-stone-200 text-stone-600"
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              {isSharing ? "Screen Live" : "Share Screen"}
+            </Button>
+
+            <div className="px-4 py-2 rounded-2xl bg-white border border-stone-200/80 flex items-center gap-2 shadow-xs">
+              <Clock className="w-4 h-4 text-[#D97706]" />
+              <span className="text-xs text-stone-500 font-medium">Time Remaining:</span>
+              <span className="font-mono text-base font-extrabold text-[#D97706] tracking-wider">
+                {formatTimer(timeLeftSeconds)}
+              </span>
+            </div>
           </div>
         </div>
 

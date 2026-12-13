@@ -41,6 +41,7 @@ import {
   Terminal,
   Award,
   Camera,
+  RefreshCw,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -124,6 +125,7 @@ export const TeacherExamDetail: React.FC = () => {
   const [qDialogOpen, setQDialogOpen] = useState(false);
   const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
   const [qType, setQType] = useState<"mcq" | "multiple_select" | "true_false" | "short_answer" | "coding">("mcq");
+  const [qTitle, setQTitle] = useState("");
   const [qText, setQText] = useState("");
   const [qOptionA, setQOptionA] = useState("");
   const [qOptionB, setQOptionB] = useState("");
@@ -136,6 +138,8 @@ export const TeacherExamDetail: React.FC = () => {
   const [qMarks, setQMarks] = useState<number>(1);
   // Coding fields
   const [qAllowedLangs, setQAllowedLangs] = useState<string[]>(["c", "cpp", "java", "python"]);
+  const [qInputFormat, setQInputFormat] = useState("");
+  const [qOutputFormat, setQOutputFormat] = useState("");
   const [qConstraints, setQConstraints] = useState("1 <= N <= 10^5");
   const [qSampleInput, setQSampleInput] = useState("");
   const [qSampleOutput, setQSampleOutput] = useState("");
@@ -173,29 +177,42 @@ export const TeacherExamDetail: React.FC = () => {
   const [activeReview, setActiveReview] = useState<SubmissionReviewResponse | null>(null);
   const [gradeInputs, setGradeInputs] = useState<Record<string, { score: number; feedback: string }>>({});
   const [savingGradeQId, setSavingGradeQId] = useState<string | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deletingExam, setDeletingExam] = useState(false);
 
-  const loadExamDetails = async () => {
+  const loadExamDetails = async (includeQuestions = true) => {
     if (!effectiveExamId) return;
     try {
-      const [exmData, altData, devData, qData, subData] = await Promise.all([
+      const promises: Promise<any>[] = [
         examsApi.get(effectiveExamId),
         alertsApi.list(effectiveExamId).catch(() => []),
         devicesApi.list().catch(() => []),
-        examsApi.getQuestions(effectiveExamId).catch(() => []),
         examsApi.getSubmissions(effectiveExamId).catch(() => []),
-      ]);
+      ];
+      if (includeQuestions) {
+        promises.push(examsApi.getQuestions(effectiveExamId).catch(() => []));
+      }
+
+      const results = await Promise.all(promises);
+      const exmData: ExamSession = results[0];
+      const altData = results[1];
+      const devData = results[2];
+      const subData = results[3];
+      const qData = includeQuestions ? results[4] : undefined;
+
       setExam(exmData);
       setPassingPct(exmData.passing_percentage ?? 40);
       setAlerts(Array.isArray(altData) ? altData : []);
       setDevices(Array.isArray(devData) ? devData : []);
-      setQuestions(Array.isArray(qData) ? qData : []);
       setSubmissions(Array.isArray(subData) ? subData : []);
-
-      if (exmData.policy_config?.random_question_assignment) {
-        examsApi
-          .getQuestionAssignments(effectiveExamId)
-          .then((asg) => setAssignments(Array.isArray(asg) ? asg : []))
-          .catch(() => {});
+      if (includeQuestions) {
+        setQuestions(Array.isArray(qData) ? qData : []);
+        if (exmData.policy_config?.random_question_assignment) {
+          examsApi
+            .getQuestionAssignments(effectiveExamId)
+            .then((asg) => setAssignments(Array.isArray(asg) ? asg : []))
+            .catch(() => {});
+        }
       }
     } catch {
       toast.error("Failed to load examination details");
@@ -206,8 +223,8 @@ export const TeacherExamDetail: React.FC = () => {
   };
 
   useEffect(() => {
-    loadExamDetails();
-    const interval = setInterval(loadExamDetails, 7000);
+    loadExamDetails(true);
+    const interval = setInterval(() => loadExamDetails(false), 20000);
     return () => clearInterval(interval);
   }, [effectiveExamId]);
 
@@ -217,6 +234,7 @@ export const TeacherExamDetail: React.FC = () => {
   const handleOpenAddQuestion = () => {
     setEditingQuestionId(null);
     setQType(isLabExam ? "coding" : "mcq");
+    setQTitle("");
     setQText("");
     setQOptionA("");
     setQOptionB("");
@@ -228,6 +246,8 @@ export const TeacherExamDetail: React.FC = () => {
     setQExplanation("");
     setQMarks(isLabExam ? 10 : 1);
     setQAllowedLangs(["c", "cpp", "java", "python"]);
+    setQInputFormat("");
+    setQOutputFormat("");
     setQConstraints("1 <= N <= 10^5");
     setQSampleInput("");
     setQSampleOutput("");
@@ -240,6 +260,7 @@ export const TeacherExamDetail: React.FC = () => {
     setEditingQuestionId(q.id);
     const qt = (q.question_type || "mcq") as any;
     setQType(qt);
+    setQTitle(q.title || "");
     setQText(q.question_text);
     setQOptionA(q.options?.[0] || "");
     setQOptionB(q.options?.[1] || "");
@@ -251,6 +272,8 @@ export const TeacherExamDetail: React.FC = () => {
     setQExplanation(q.explanation || "");
     setQMarks(q.marks);
     setQAllowedLangs(q.allowed_languages && q.allowed_languages.length ? q.allowed_languages : ["c", "cpp", "java", "python"]);
+    setQInputFormat(q.input_format || "");
+    setQOutputFormat(q.output_format || "");
     setQConstraints(q.constraints || "");
     setQSampleInput(q.sample_input || "");
     setQSampleOutput(q.sample_output || "");
@@ -267,11 +290,12 @@ export const TeacherExamDetail: React.FC = () => {
     e.preventDefault();
     if (!effectiveExamId) return;
     if (!qText.trim()) {
-      toast.error("Please enter question prompt");
+      toast.error(qType === "coding" ? "Please enter problem description" : "Please enter question prompt");
       return;
     }
 
     let payload: any = {
+      title: qTitle.trim() || undefined,
       question_text: qText.trim(),
       question_type: qType,
       marks: qMarks,
@@ -309,13 +333,29 @@ export const TeacherExamDetail: React.FC = () => {
       payload.options = [];
       payload.correct_answers = accepted;
     } else if (qType === "coding") {
+      const cleanedCases = qTestCases
+        .filter((tc) => tc.expected_output.trim() !== "")
+        .map((tc) => ({
+          input: tc.input,
+          expected_output: tc.expected_output,
+          is_hidden: Boolean(tc.is_hidden),
+          marks: Math.max(1, Number(tc.marks) || 1),
+        }));
+
+      if (cleanedCases.length === 0 && !qSampleOutput.trim()) {
+        toast.error("Add Expected Output for at least one test case or Sample Expected Output for strict grading.");
+        return;
+      }
+
       payload.options = qAllowedLangs.length ? qAllowedLangs : ["python"];
       payload.allowed_languages = qAllowedLangs.length ? qAllowedLangs : ["python"];
+      payload.input_format = qInputFormat.trim() || undefined;
+      payload.output_format = qOutputFormat.trim() || undefined;
       payload.constraints = qConstraints;
       payload.sample_input = qSampleInput;
       payload.sample_output = qSampleOutput;
       payload.starter_code = qStarterCode;
-      payload.test_cases = qTestCases.filter((tc) => tc.expected_output.trim() !== "" || tc.input.trim() !== "");
+      payload.test_cases = cleanedCases;
     }
 
     setSavingQuestion(true);
@@ -648,6 +688,29 @@ export const TeacherExamDetail: React.FC = () => {
     }
   };
 
+  const handleRegenerateExamPin = async () => {
+    if (!effectiveExamId) return;
+    try {
+      const updated = await examsApi.regenerateCode(effectiveExamId);
+      setExam(updated);
+      toast.success("New exam entry PIN generated!");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to regenerate exam PIN");
+    }
+  };
+
+  const handleToggleExamPinStatus = async () => {
+    if (!effectiveExamId || !exam) return;
+    const nextEnabled = exam.is_access_code_enabled === false;
+    try {
+      const updated = await examsApi.setAccessCodeStatus(effectiveExamId, nextEnabled);
+      setExam(updated);
+      toast.success(nextEnabled ? "Exam access PIN enabled" : "Exam access PIN disabled");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to toggle exam access PIN");
+    }
+  };
+
   const handleAcknowledge = async (alertId: string) => {
     try {
       await alertsApi.acknowledge(alertId, "Acknowledged by proctor");
@@ -693,13 +756,28 @@ export const TeacherExamDetail: React.FC = () => {
 
   const handleEnd = async () => {
     if (!effectiveExamId) return;
-    if (!window.confirm("End this examination and finalize submissions?")) return;
+    if (!window.confirm("Stop this examination immediately and close all connected student sessions?")) return;
     try {
       await examsApi.end(effectiveExamId);
-      toast.success("Examination finalized");
-      loadExamDetails();
+      toast.success("Examination stopped and finalized");
+      loadExamDetails(false);
     } catch (err: any) {
-      toast.error(err.message || "Failed to end exam");
+      toast.error(err.message || "Failed to stop exam");
+    }
+  };
+
+  const handleConfirmDeleteExam = async () => {
+    if (!effectiveExamId) return;
+    setDeletingExam(true);
+    try {
+      const res = await examsApi.delete(effectiveExamId);
+      toast.success(res.message || "Examination deleted");
+      setDeleteDialogOpen(false);
+      navigate("/exams", { replace: true });
+    } catch (err: any) {
+      toast.error(err.message || "Failed to delete exam");
+    } finally {
+      setDeletingExam(false);
     }
   };
 
@@ -750,6 +828,14 @@ export const TeacherExamDetail: React.FC = () => {
             <Award className="w-3.5 h-3.5" />
             {exam.is_results_published ? "Results Published" : "Publish Results"}
           </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setDeleteDialogOpen(true)}
+            className="rounded-xl text-xs gap-1.5 border-rose-200 text-rose-600 hover:bg-rose-50 hover:text-rose-700"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Delete Exam
+          </Button>
         </div>
       </div>
 
@@ -773,13 +859,28 @@ export const TeacherExamDetail: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="px-4 py-2.5 rounded-2xl bg-[#FAF9F6] border border-stone-200 flex items-center gap-3">
+          <div className="px-4 py-2.5 rounded-2xl bg-[#FAF9F6] border border-stone-200 flex items-center gap-2.5">
             <div>
-              <span className="text-[10px] uppercase font-bold text-stone-400 block">Entry PIN</span>
+              <span className="text-[10px] uppercase font-bold text-stone-400 block">
+                Entry PIN {exam.is_access_code_enabled === false ? "(Disabled)" : ""}
+              </span>
               <span className="font-mono text-base font-extrabold text-[#16A34A] tracking-widest">{exam.exam_code}</span>
             </div>
-            <Button size="sm" variant="ghost" onClick={handleCopyPin} className="h-8 w-8 p-0">
+            <Button size="sm" variant="ghost" onClick={handleCopyPin} className="h-8 w-8 p-0" title="Copy PIN">
               {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={handleRegenerateExamPin} className="h-8 w-8 p-0" title="Regenerate Exam PIN">
+              <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={handleToggleExamPinStatus}
+              className={`h-8 px-2 text-[11px] font-bold ${exam.is_access_code_enabled === false ? "text-emerald-600" : "text-rose-600"}`}
+              title={exam.is_access_code_enabled === false ? "Enable Exam PIN" : "Disable Exam PIN"}
+            >
+              {exam.is_access_code_enabled === false ? <Unlock className="w-3.5 h-3.5 mr-1" /> : <Lock className="w-3.5 h-3.5 mr-1" />}
+              {exam.is_access_code_enabled === false ? "Enable" : "Disable"}
             </Button>
           </div>
 
@@ -797,7 +898,7 @@ export const TeacherExamDetail: React.FC = () => {
                 <Pause className="w-3.5 h-3.5" /> Pause
               </Button>
               <Button variant="destructive" onClick={handleEnd} className="text-xs rounded-xl h-10 gap-1">
-                <Square className="w-3.5 h-3.5" /> End
+                <Square className="w-3.5 h-3.5" /> Stop Exam
               </Button>
             </>
           )}
@@ -807,7 +908,7 @@ export const TeacherExamDetail: React.FC = () => {
                 <RotateCcw className="w-3.5 h-3.5" /> Resume
               </Button>
               <Button variant="destructive" onClick={handleEnd} className="text-xs rounded-xl h-10 gap-1">
-                <Square className="w-3.5 h-3.5" /> End
+                <Square className="w-3.5 h-3.5" /> Stop Exam
               </Button>
             </>
           )}
@@ -980,6 +1081,9 @@ export const TeacherExamDetail: React.FC = () => {
                             {q.marks} Marks
                           </Badge>
                         </div>
+                        {q.title && (
+                          <p className="text-sm font-extrabold text-slate-900">{q.title}</p>
+                        )}
                         <p className="text-sm font-bold text-slate-900 whitespace-pre-wrap">{q.question_text}</p>
                       </div>
 
@@ -1235,14 +1339,28 @@ export const TeacherExamDetail: React.FC = () => {
               ))}
             </div>
 
+            {qType === "coding" && (
+              <div>
+                <Label className="text-xs font-bold">Question Title *</Label>
+                <Input
+                  value={qTitle}
+                  onChange={(e) => setQTitle(e.target.value)}
+                  placeholder="e.g. Sum of Two Numbers"
+                  className="mt-1 h-9 text-xs"
+                />
+              </div>
+            )}
+
             <div>
-              <Label className="text-xs font-bold">Question Prompt *</Label>
+              <Label className="text-xs font-bold">
+                {qType === "coding" ? "Problem Description *" : "Question Prompt *"}
+              </Label>
               <Textarea
                 value={qText}
                 onChange={(e) => setQText(e.target.value)}
                 required
                 rows={3}
-                placeholder="Enter question statement..."
+                placeholder={qType === "coding" ? "Describe the problem, task requirements, and edge cases..." : "Enter question statement..."}
                 className="mt-1 text-xs rounded-xl"
               />
             </div>
@@ -1250,7 +1368,7 @@ export const TeacherExamDetail: React.FC = () => {
             {qType === "coding" ? (
               <div className="space-y-4 p-4 rounded-2xl bg-purple-50/50 border border-purple-200">
                 <div>
-                  <Label className="text-xs font-bold block mb-1.5">Allowed Languages</Label>
+                  <Label className="text-xs font-bold block mb-1.5">Allowed Programming Languages</Label>
                   <div className="flex flex-wrap gap-2">
                     {ALL_LANGUAGES.map((lang) => (
                       <label key={lang} className="flex items-center gap-1.5 text-xs font-semibold bg-white px-3 py-1.5 rounded-xl border border-stone-200 cursor-pointer">
@@ -1269,6 +1387,29 @@ export const TeacherExamDetail: React.FC = () => {
                   </div>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <Label className="text-xs font-bold">Input Format</Label>
+                    <Textarea
+                      value={qInputFormat}
+                      onChange={(e) => setQInputFormat(e.target.value)}
+                      rows={2}
+                      placeholder="e.g. Two space-separated integers A and B"
+                      className="mt-1 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label className="text-xs font-bold">Output Format</Label>
+                    <Textarea
+                      value={qOutputFormat}
+                      onChange={(e) => setQOutputFormat(e.target.value)}
+                      rows={2}
+                      placeholder="e.g. Single integer representing A + B"
+                      className="mt-1 text-xs"
+                    />
+                  </div>
+                </div>
+
                 <div>
                   <Label className="text-xs font-bold">Constraints</Label>
                   <Input
@@ -1282,32 +1423,77 @@ export const TeacherExamDetail: React.FC = () => {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <Label className="text-xs font-bold">Sample Input</Label>
-                    <Textarea value={qSampleInput} onChange={(e) => setQSampleInput(e.target.value)} rows={2} className="mt-1 text-xs font-mono" />
+                    <Textarea value={qSampleInput} onChange={(e) => setQSampleInput(e.target.value)} rows={2} placeholder="e.g. 2 3" className="mt-1 text-xs font-mono" />
                   </div>
                   <div>
-                    <Label className="text-xs font-bold">Sample Output</Label>
-                    <Textarea value={qSampleOutput} onChange={(e) => setQSampleOutput(e.target.value)} rows={2} className="mt-1 text-xs font-mono" />
+                    <Label className="text-xs font-bold">Expected Sample Output</Label>
+                    <Textarea value={qSampleOutput} onChange={(e) => setQSampleOutput(e.target.value)} rows={2} placeholder="e.g. 5" className="mt-1 text-xs font-mono" />
                   </div>
                 </div>
 
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-xs font-bold">Evaluation Test Cases</Label>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setQTestCases((prev) => [...prev, { input: "", expected_output: "", is_hidden: false, marks: 5 }])}
-                      className="h-7 text-[11px] rounded-lg"
-                    >
-                      <Plus className="w-3 h-3 mr-1" /> Add Case
-                    </Button>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label className="text-xs font-bold">
+                      Automated Test Cases (Public &amp; Hidden) • Total Test Marks:{" "}
+                      <span className="font-mono text-purple-700">
+                        {qTestCases.reduce((sum, tc) => sum + Math.max(0, Number(tc.marks) || 0), 0)}
+                      </span>
+                    </Label>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          const sum = qTestCases.reduce((acc, tc) => acc + Math.max(0, Number(tc.marks) || 0), 0);
+                          if (sum > 0) setQMarks(sum);
+                        }}
+                        className="h-7 text-[11px] rounded-lg"
+                      >
+                        Sync Total Marks
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setQTestCases((prev) => {
+                            const next = [...prev, { input: "", expected_output: "", is_hidden: false, marks: 5 }];
+                            const sum = next.reduce((acc, tc) => acc + Math.max(0, Number(tc.marks) || 0), 0);
+                            if (sum > 0) setQMarks(sum);
+                            return next;
+                          });
+                        }}
+                        className="h-7 text-[11px] rounded-lg"
+                      >
+                        <Plus className="w-3 h-3 mr-1" /> Add Case
+                      </Button>
+                    </div>
                   </div>
                   {qTestCases.map((tc, idx) => (
                     <div key={idx} className="p-3 rounded-xl bg-white border border-stone-200 space-y-2">
-                      <div className="flex items-center justify-between text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="font-bold">Test Case #{idx + 1}</span>
                         <div className="flex items-center gap-3">
+                          <label className="flex items-center gap-1 text-[11px] font-semibold">
+                            <span>Marks:</span>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={100}
+                              value={tc.marks ?? 5}
+                              onChange={(e) => {
+                                const val = Math.max(1, Number(e.target.value) || 1);
+                                setQTestCases((prev) => {
+                                  const next = prev.map((item, i) => (i === idx ? { ...item, marks: val } : item));
+                                  const sum = next.reduce((acc, item) => acc + Math.max(0, Number(item.marks) || 0), 0);
+                                  if (sum > 0) setQMarks(sum);
+                                  return next;
+                                });
+                              }}
+                              className="h-6 w-14 text-[11px] font-mono px-1.5"
+                            />
+                          </label>
                           <label className="flex items-center gap-1 text-[11px] cursor-pointer">
                             <input
                               type="checkbox"
@@ -1321,7 +1507,14 @@ export const TeacherExamDetail: React.FC = () => {
                           {qTestCases.length > 1 && (
                             <button
                               type="button"
-                              onClick={() => setQTestCases((prev) => prev.filter((_, i) => i !== idx))}
+                              onClick={() => {
+                                setQTestCases((prev) => {
+                                  const next = prev.filter((_, i) => i !== idx);
+                                  const sum = next.reduce((acc, item) => acc + Math.max(0, Number(item.marks) || 0), 0);
+                                  if (sum > 0) setQMarks(sum);
+                                  return next;
+                                });
+                              }}
                               className="text-rose-600 text-[11px]"
                             >
                               Remove
@@ -1331,7 +1524,7 @@ export const TeacherExamDetail: React.FC = () => {
                       </div>
                       <div className="grid grid-cols-2 gap-2">
                         <Textarea
-                          placeholder="STDIN input"
+                          placeholder="STDIN input (e.g. 2 3)"
                           value={tc.input}
                           onChange={(e) =>
                             setQTestCases((prev) => prev.map((item, i) => (i === idx ? { ...item, input: e.target.value } : item)))
@@ -1340,7 +1533,7 @@ export const TeacherExamDetail: React.FC = () => {
                           className="text-xs font-mono"
                         />
                         <Textarea
-                          placeholder="Expected STDOUT"
+                          placeholder="Expected STDOUT (e.g. 5)"
                           value={tc.expected_output}
                           onChange={(e) =>
                             setQTestCases((prev) => prev.map((item, i) => (i === idx ? { ...item, expected_output: e.target.value } : item)))
@@ -1461,6 +1654,9 @@ export const TeacherExamDetail: React.FC = () => {
             <DialogTitle className="flex items-center gap-2">
               <Database className="w-4 h-4 text-[#16A34A]" /> Import from Question Bank
             </DialogTitle>
+            <DialogDescription className="text-xs">
+              Select stored questions from your institutional banks to add into this examination.
+            </DialogDescription>
           </DialogHeader>
           {banks.length === 0 ? (
             <p className="text-xs text-stone-500 py-8 text-center">No Question Banks created yet. Visit Question Bank page first.</p>
@@ -1527,6 +1723,9 @@ export const TeacherExamDetail: React.FC = () => {
             <DialogTitle className="flex items-center gap-2">
               <FileJson className="w-4 h-4 text-[#16A34A]" /> Bulk Import JSON Questions
             </DialogTitle>
+            <DialogDescription className="text-xs">
+              Upload or paste structured JSON for theory MCQs or practical lab problems and test cases.
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -1612,6 +1811,9 @@ export const TeacherExamDetail: React.FC = () => {
         <DialogContent className="sm:max-w-2xl rounded-3xl max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Random Question Assignments ({assignments.length})</DialogTitle>
+            <DialogDescription className="text-xs">
+              View per-student randomized question sets distributed across enrolled candidates.
+            </DialogDescription>
           </DialogHeader>
           {assignments.length === 0 ? (
             <p className="text-xs text-stone-500 py-6 text-center">Click "Distribute Now" to assign questions to enrolled candidates.</p>
@@ -1741,6 +1943,9 @@ export const TeacherExamDetail: React.FC = () => {
         <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto rounded-3xl">
           <DialogHeader>
             <DialogTitle>Candidate Exam Preview</DialogTitle>
+            <DialogDescription className="text-xs">
+              Preview questions and mark weightings as presented to enrolled students.
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             {questions.map((q, idx) => (
@@ -1753,6 +1958,26 @@ export const TeacherExamDetail: React.FC = () => {
               </div>
             ))}
           </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* DELETE EXAM CONFIRMATION DIALOG */}
+      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+        <DialogContent className="sm:max-w-md rounded-3xl bg-white">
+          <DialogHeader>
+            <DialogTitle className="text-base font-extrabold text-rose-700">Delete Examination?</DialogTitle>
+            <DialogDescription className="text-xs text-stone-500">
+              Remove &quot;{exam.title}&quot; from active examinations? Exams with existing submissions or academic records are safely archived instead of permanently purged.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 pt-2">
+            <Button variant="outline" onClick={() => setDeleteDialogOpen(false)} disabled={deletingExam} className="rounded-xl text-xs">
+              Cancel
+            </Button>
+            <Button variant="destructive" onClick={handleConfirmDeleteExam} disabled={deletingExam} className="rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700">
+              {deletingExam ? "Deleting..." : "Confirm Delete"}
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

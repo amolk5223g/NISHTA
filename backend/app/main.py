@@ -21,6 +21,7 @@ from backend.app.api.routes.question_banks import router as question_banks_route
 from backend.app.api.routes.media import router as media_router
 from backend.app.api.routes.compiler import router as compiler_router
 from backend.app.api.routes.notes import router as notes_router
+from backend.app.api.routes.profile import router as profile_router
 from backend.app.websocket.routes import router as ws_router
 
 
@@ -45,7 +46,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
-    allow_origin_regex=r"^https?://.*$",
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -115,6 +116,7 @@ app.include_router(question_banks_router, prefix=api_v1_prefix)
 app.include_router(media_router, prefix=api_v1_prefix)
 app.include_router(compiler_router, prefix=api_v1_prefix)
 app.include_router(notes_router, prefix=api_v1_prefix)
+app.include_router(profile_router, prefix=api_v1_prefix)
 
 # Mount Real-Time WebSocket Routes
 app.include_router(ws_router)

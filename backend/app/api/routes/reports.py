@@ -27,7 +27,7 @@ def get_exam_report_summary(
     """
     Generates comprehensive, persisted institutional report summary for an examination session.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
     if exam.teacher_id != current_user.id:
@@ -116,7 +116,7 @@ def export_exam_csv(
     """
     Exports clean, human-readable CSV of examination submissions, scores, and integrity incidents.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
     if exam.teacher_id != current_user.id:
@@ -185,7 +185,7 @@ def record_authorized_evidence_snapshot(
     Records an authorized, transparent timestamped evidence snapshot associated with an exam breach.
     Guarantees: Never covert, student client displays visible indicator.
     """
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
 
@@ -227,7 +227,7 @@ def export_submission_pdf(
     db: Session = Depends(get_db)
 ):
     """Generates certified academic PDF transcript & scorecard for a candidate's exam submission."""
-    exam = db.query(ExamSession).filter(ExamSession.id == exam_id).first()
+    exam = db.query(ExamSession).filter(ExamSession.id == exam_id, ExamSession.is_archived.is_(False)).first()
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exam not found")
 

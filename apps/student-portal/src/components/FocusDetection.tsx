@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import {
   Camera,
   AlertCircle,
@@ -14,7 +14,6 @@ import {
 } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import * as tmImage from "@teachablemachine/image";
 import { startContinuousAlarm, stopContinuousAlarm, isAlarmPlaying } from "@/utils/beep";
 
 export type VisionPresenceStatus = "focused" | "looking_away" | "moved_from_desk";
@@ -41,7 +40,6 @@ interface FocusState {
   loadingStage?: string;
   error?: string;
   engineLabel?: string;
-  predictions?: { className: string; probability: number }[];
 }
 
 export interface FocusDistractionEventPayload {
@@ -73,7 +71,128 @@ interface FocusDetectionProps {
 const MEDIAPIPE_SCRIPT_URL = "/mediapipe/face_detection/face_detection.js";
 const LOCAL_OPENCV_URL = "/opencv.js";
 
-const FocusDetection = ({
+// Module-level singletons prevent duplicate downloads & StrictMode WASM corruption
+const scriptLoadPromises = new Map<string, Promise<void>>();
+let openCvRuntimePromise: Promise<any> | null = null;
+let openCvXmlLoaded = false;
+
+function loadScriptOnce(src: string, matchPart: string): Promise<void> {
+  const existingPromise = scriptLoadPromises.get(matchPart);
+  if (existingPromise) return existingPromise;
+
+  const p = new Promise<void>((resolve, reject) => {
+    const existingEl = document.querySelector(`script[src*="${matchPart}"]`) as HTMLScriptElement | null;
+    if (existingEl && existingEl.getAttribute("data-loaded") === "true") {
+      resolve();
+      return;
+    }
+
+    const script = existingEl || document.createElement("script");
+    if (!existingEl) {
+      script.src = src;
+      script.async = true;
+      script.type = "text/javascript";
+    }
+
+    const onLoad = () => {
+      script.setAttribute("data-loaded", "true");
+      resolve();
+    };
+    const onErr = () => {
+      scriptLoadPromises.delete(matchPart);
+      reject(new Error(`Failed to load script ${src}`));
+    };
+
+    script.addEventListener("load", onLoad, { once: true });
+    script.addEventListener("error", onErr, { once: true });
+
+    if (!existingEl) {
+      document.body.appendChild(script);
+    } else {
+      // Handle case where tag was inserted previously and finished before React bound listener
+      setTimeout(() => {
+        if (matchPart.includes("face_detection") && window.FaceDetection) {
+          script.setAttribute("data-loaded", "true");
+          resolve();
+        } else if (matchPart.includes("opencv") && window.cv) {
+          script.setAttribute("data-loaded", "true");
+          resolve();
+        }
+      }, 250);
+    }
+  });
+
+  scriptLoadPromises.set(matchPart, p);
+  return p;
+}
+
+async function getSharedOpenCVRuntime(): Promise<any> {
+  if (openCvRuntimePromise) return openCvRuntimePromise;
+
+  openCvRuntimePromise = (async () => {
+    await loadScriptOnce(LOCAL_OPENCV_URL, "opencv.js");
+    const waitStart = Date.now();
+    while (!window.cv && Date.now() - waitStart < 10000) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (!window.cv) {
+      throw new Error("Local /opencv.js failed to expose window.cv");
+    }
+
+    let cvObj = window.cv;
+    if (typeof cvObj === "function") {
+      cvObj = await cvObj();
+    } else if (cvObj && typeof cvObj.then === "function") {
+      cvObj = await cvObj;
+    } else if (!cvObj.Mat) {
+      await new Promise<void>((resolve, reject) => {
+        const deadline = Date.now() + 10000;
+        const prevCb = cvObj.onRuntimeInitialized;
+        cvObj.onRuntimeInitialized = () => {
+          prevCb?.();
+          resolve();
+        };
+        const poll = setInterval(() => {
+          if (cvObj.Mat && cvObj.CascadeClassifier) {
+            clearInterval(poll);
+            resolve();
+          } else if (Date.now() > deadline) {
+            clearInterval(poll);
+            reject(new Error("OpenCV WASM readiness timeout"));
+          }
+        }, 120);
+      });
+    }
+    window.cv = cvObj;
+    return cvObj;
+  })().catch((err) => {
+    openCvRuntimePromise = null;
+    throw err;
+  });
+
+  return openCvRuntimePromise;
+}
+
+async function loadXmlToOpenCVOnce(cv: any, url: string, path: string): Promise<boolean> {
+  if (!cv || !cv.FS_createDataFile) return false;
+  try {
+    if (cv.FS_analyzePath?.("/" + path)?.exists) return true;
+    const response = await fetch(url);
+    if (!response.ok) return false;
+    const buffer = await response.arrayBuffer();
+    const data = new Uint8Array(buffer);
+    try {
+      cv.FS_unlink("/" + path);
+    } catch {}
+    cv.FS_createDataFile("/", path, data, true, false, false);
+    return true;
+  } catch (e) {
+    console.warn(`OpenCV XML load notice for ${path}:`, e);
+    return false;
+  }
+}
+
+const FocusDetectionInner = ({
   onDistractedTooLong,
   onDistractionEvent,
   onPresenceChange,
@@ -84,6 +203,7 @@ const FocusDetection = ({
   lookingAwayThresholdSeconds = 7,
 }: FocusDetectionProps) => {
   const isMountedRef = useRef<boolean>(true);
+  const initRunIdRef = useRef<number>(0);
   const isDetectingRef = useRef<boolean>(false);
   const pausedRef = useRef<boolean>(paused);
   const audioEnabledRef = useRef<boolean>(audioAlertsEnabled);
@@ -128,7 +248,6 @@ const FocusDetection = ({
   // Vision Engine Refs
   const mpDetectorRef = useRef<any>(null);
   const mpResolveRef = useRef<((results: any) => void) | null>(null);
-  const tmModelRef = useRef<tmImage.CustomMobileNet | null>(null);
   const cvReadyRef = useRef<any>(null);
   const faceCascadeRef = useRef<any>(null);
   const eyeCascadeRef = useRef<any>(null);
@@ -144,7 +263,6 @@ const FocusDetection = ({
 
   // UI Status
   const [faceDetected, setFaceDetected] = useState<boolean>(false);
-  const [eyesDetected, setEyesDetected] = useState<boolean>(false);
   const [awayCounter, setAwayCounter] = useState<number>(0);
   const [alarmActive, setAlarmActive] = useState<boolean>(false);
   const [statusReason, setStatusReason] = useState<string>("Initializing vision models...");
@@ -158,55 +276,22 @@ const FocusDetection = ({
     engineLabel: "Loading",
   });
 
-  // Load classic script safely once
-  const loadScript = useCallback((src: string, matchPart: string): Promise<void> => {
-    return new Promise((resolve, reject) => {
-      const existing = document.querySelector(`script[src*="${matchPart}"]`) as HTMLScriptElement | null;
-      if (existing) {
-        if (existing.getAttribute("data-loaded") === "true") {
-          resolve();
-          return;
-        }
-        const onLoad = () => {
-          existing.setAttribute("data-loaded", "true");
-          resolve();
-        };
-        const onErr = () => reject(new Error(`Failed to load ${src}`));
-        existing.addEventListener("load", onLoad, { once: true });
-        existing.addEventListener("error", onErr, { once: true });
-        // Timeout fallback if script already loaded before listener attached
-        setTimeout(() => resolve(), 1500);
-        return;
-      }
-
-      const script = document.createElement("script");
-      script.src = src;
-      script.async = true;
-      script.type = "text/javascript";
-      script.onload = () => {
-        script.setAttribute("data-loaded", "true");
-        resolve();
-      };
-      script.onerror = () => reject(new Error(`Failed to load ${src}`));
-      document.body.appendChild(script);
-    });
-  }, []);
-
-  // Load MediaPipe FaceDetection locally from /mediapipe/face_detection/
-  const initMediaPipeFaceDetector = useCallback(async (): Promise<any> => {
+  // Load MediaPipe FaceDetection cleanly without blocking React StrictMode
+  const initMediaPipeFaceDetector = useCallback(async (runId: number): Promise<any> => {
     if (!window.FaceDetection) {
-      await loadScript(MEDIAPIPE_SCRIPT_URL, "face_detection.js");
+      await loadScriptOnce(MEDIAPIPE_SCRIPT_URL, "face_detection.js");
     }
 
-    // Wait briefly for window.FaceDetection global registration
     const waitStart = Date.now();
-    while (!window.FaceDetection && Date.now() - waitStart < 4000) {
-      await new Promise((r) => setTimeout(r, 100));
+    while (!window.FaceDetection && Date.now() - waitStart < 6000) {
+      if (!isMountedRef.current || initRunIdRef.current !== runId) return null;
+      await new Promise((r) => setTimeout(r, 80));
     }
 
     if (!window.FaceDetection) {
       throw new Error("MediaPipe FaceDetection constructor unavailable");
     }
+    if (!isMountedRef.current || initRunIdRef.current !== runId) return null;
 
     const detector = new window.FaceDetection({
       locateFile: (file: string) => `/mediapipe/face_detection/${file}`,
@@ -214,7 +299,7 @@ const FocusDetection = ({
     detector.setOptions({
       selfieMode: false,
       model: "short",
-      minDetectionConfidence: 0.55,
+      minDetectionConfidence: 0.5,
     });
     detector.onResults((results: any) => {
       if (mpResolveRef.current) {
@@ -226,70 +311,55 @@ const FocusDetection = ({
     if (typeof detector.initialize === "function") {
       await detector.initialize();
     }
+    if (!isMountedRef.current || initRunIdRef.current !== runId) {
+      try {
+        await detector.close?.();
+      } catch {}
+      return null;
+    }
     return detector;
-  }, [loadScript]);
+  }, []);
 
-  // Load local OpenCV.js and wait for Promise / WASM runtime properly
-  const initLocalOpenCV = useCallback(async (): Promise<any> => {
-    await loadScript(LOCAL_OPENCV_URL, "opencv.js");
+  const initFallbackOpenCV = useCallback(async (runId: number) => {
+    const cv = await getSharedOpenCVRuntime();
+    if (!isMountedRef.current || initRunIdRef.current !== runId) return false;
+    cvReadyRef.current = cv;
 
-    const waitStart = Date.now();
-    while (!window.cv && Date.now() - waitStart < 6000) {
-      await new Promise((r) => setTimeout(r, 120));
-    }
-    if (!window.cv) {
-      throw new Error("Local /opencv.js did not initialize window.cv");
-    }
-
-    let cvObj = window.cv;
-    if (typeof cvObj === "function") {
-      cvObj = await cvObj();
-    } else if (cvObj && typeof cvObj.then === "function") {
-      cvObj = await cvObj;
-    } else if (!cvObj.Mat) {
-      await new Promise<void>((resolve, reject) => {
-        const deadline = Date.now() + 7000;
-        const prevCb = cvObj.onRuntimeInitialized;
-        cvObj.onRuntimeInitialized = () => {
-          prevCb?.();
-          resolve();
-        };
-        const poll = setInterval(() => {
-          if (cvObj.Mat && cvObj.CascadeClassifier) {
-            clearInterval(poll);
-            resolve();
-          } else if (Date.now() > deadline) {
-            clearInterval(poll);
-            reject(new Error("OpenCV WASM runtime readiness timeout"));
-          }
-        }, 150);
-      });
+    if (!openCvXmlLoaded) {
+      const okFace = await loadXmlToOpenCVOnce(
+        cv,
+        "/models/haarcascade_frontalface_default.xml",
+        "haarcascade_frontalface_default.xml"
+      );
+      const okEye = await loadXmlToOpenCVOnce(
+        cv,
+        "/models/haarcascade_eye.xml",
+        "haarcascade_eye.xml"
+      );
+      openCvXmlLoaded = okFace;
+      if (!okFace) return false;
+      if (okEye) {
+        const ec = new cv.CascadeClassifier();
+        if (ec.load("haarcascade_eye.xml")) {
+          eyeCascadeRef.current = ec;
+        } else {
+          ec.delete();
+        }
+      }
+    } else if (!eyeCascadeRef.current && cv.FS_analyzePath?.("/haarcascade_eye.xml")?.exists) {
+      const ec = new cv.CascadeClassifier();
+      if (ec.load("haarcascade_eye.xml")) eyeCascadeRef.current = ec;
+      else ec.delete();
     }
 
-    window.cv = cvObj;
-    return cvObj;
-  }, [loadScript]);
-
-  const loadXmlToOpenCV = async (cv: any, url: string, path: string): Promise<boolean> => {
-    if (!cv || !cv.FS_createDataFile) return false;
-    try {
-      const response = await fetch(url);
-      if (!response.ok) return false;
-      const buffer = await response.arrayBuffer();
-      const data = new Uint8Array(buffer);
-      try {
-        cv.FS_unlink("/" + path);
-      } catch {}
-      try {
-        cv.FS_unlink(path);
-      } catch {}
-      cv.FS_createDataFile("/", path, data, true, false, false);
+    const fc = new cv.CascadeClassifier();
+    if (fc.load("haarcascade_frontalface_default.xml")) {
+      faceCascadeRef.current = fc;
       return true;
-    } catch (e) {
-      console.warn(`OpenCV XML load warning for ${path}:`, e);
-      return false;
     }
-  };
+    fc.delete();
+    return false;
+  }, []);
 
   // Draw live face box & eye landmarks overlay onto overlayCanvasRef
   const drawOverlay = (
@@ -385,7 +455,7 @@ const FocusDetection = ({
     });
   };
 
-  // Main Detection Loop
+  // Smooth ~750ms AI inference loop (only runs fallback OpenCV if MediaPipe unavailable)
   const startDetectionLoop = useCallback(() => {
     if (isDetectingRef.current) return;
     isDetectingRef.current = true;
@@ -402,12 +472,13 @@ const FocusDetection = ({
         video.readyState < 2 ||
         !video.videoWidth ||
         !video.videoHeight ||
-        pausedRef.current
+        pausedRef.current ||
+        document.visibilityState === "hidden"
       ) {
         lastFrameMsRef.current = Date.now();
         loopTimerRef.current = setTimeout(() => {
           rafRef.current = requestAnimationFrame(detect);
-        }, 400);
+        }, 500);
         return;
       }
 
@@ -431,9 +502,7 @@ const FocusDetection = ({
         let opencvFaceRect: { x: number; y: number; width: number; height: number } | null = null;
         let reasonText = "Scanning desk & posture...";
 
-        // -------------------------------------------------------------
-        // 1. Primary: MediaPipe FaceDetection (Face Box + 6 Landmarks)
-        // -------------------------------------------------------------
+        // 1. Primary: MediaPipe FaceDetection (Face Box + Landmarks)
         if (mpDetectorRef.current) {
           const mpRes = await runMediaPipeFrame(video);
           activeEngine = "MediaPipe Vision";
@@ -448,21 +517,20 @@ const FocusDetection = ({
                 ? topDetection.V[0].ga
                 : typeof topDetection.score?.[0] === "number"
                 ? topDetection.score[0]
-                : 0.9;
+                : 0.92;
 
-            // Ensure face is meaningfully inside the webcam viewport
             const inFrame =
               bb &&
-              bb.width >= 0.06 &&
-              bb.height >= 0.06 &&
-              bb.xCenter >= 0.04 &&
-              bb.xCenter <= 0.96 &&
-              bb.yCenter >= 0.04 &&
-              bb.yCenter <= 0.96;
+              bb.width >= 0.05 &&
+              bb.height >= 0.05 &&
+              bb.xCenter >= 0.03 &&
+              bb.xCenter <= 0.97 &&
+              bb.yCenter >= 0.03 &&
+              bb.yCenter <= 0.97;
 
             if (inFrame) {
               faceVisible = true;
-              modelConfidence = Math.min(1, Math.max(0.55, rawScore));
+              modelConfidence = Math.min(1, Math.max(0.6, rawScore));
 
               const rightEye = landmarks[0];
               const leftEye = landmarks[1];
@@ -475,140 +543,78 @@ const FocusDetection = ({
                 const eyeMidX = (rightEye.x + leftEye.x) / 2;
                 const eyeMidY = (rightEye.y + leftEye.y) / 2;
 
-                const eyesSpreadValid = eyeDist >= 0.025;
-                if (eyesSpreadValid && nose) {
+                if (eyeDist >= 0.012 && nose) {
                   const yawRatio = Math.abs(nose.x - eyeMidX) / Math.max(eyeDist, 0.001);
                   const pitchRatio = (nose.y - eyeMidY) / Math.max(eyeDist, 0.001);
 
                   eyesVisible = true;
-                  gazeCentered = yawRatio <= 0.62 && pitchRatio >= 0.12 && pitchRatio <= 1.38;
+                  gazeCentered = yawRatio <= 0.72 && pitchRatio >= -0.1 && pitchRatio <= 1.75;
 
                   if (!gazeCentered) {
                     reasonText =
-                      yawRatio > 0.62
+                      yawRatio > 0.72
                         ? "Head turned away from screen"
                         : "Looking down or away from screen";
                   } else {
                     reasonText = "Face & eyes locked on screen";
                   }
-                } else if (eyesSpreadValid) {
+                } else {
                   eyesVisible = true;
                   gazeCentered = true;
                   reasonText = "Face & eyes detected";
                 }
+              } else {
+                eyesVisible = true;
+                gazeCentered = true;
+                reasonText = "Face detected in frame";
               }
             }
           }
-        }
-
-        // -------------------------------------------------------------
-        // 2. Secondary / Eye Verification: Local OpenCV Haar Cascade
-        // -------------------------------------------------------------
-        const cv = cvReadyRef.current;
-        const wCtx = workCanvas.getContext("2d");
-        if (cv && faceCascadeRef.current && wCtx) {
-          const targetW = 320;
-          const targetH = Math.max(180, Math.round((video.videoHeight / video.videoWidth) * targetW));
-          workCanvas.width = targetW;
-          workCanvas.height = targetH;
-          wCtx.drawImage(video, 0, 0, targetW, targetH);
-
-          src = cv.imread(workCanvas);
-          gray = new cv.Mat();
-          cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY, 0);
-          cv.equalizeHist(gray, gray);
-
-          facesVec = new cv.RectVector();
-          minFaceSize = new cv.Size(36, 36);
-          maxFaceSize = new cv.Size(0, 0);
-          faceCascadeRef.current.detectMultiScale(gray, facesVec, 1.15, 3, 0, minFaceSize, maxFaceSize);
-
-          if (facesVec.size() > 0) {
-            const fRect = facesVec.get(0);
-            const scaleX = video.videoWidth / targetW;
-            const scaleY = video.videoHeight / targetH;
-            opencvFaceRect = {
-              x: fRect.x * scaleX,
-              y: fRect.y * scaleY,
-              width: fRect.width * scaleX,
-              height: fRect.height * scaleY,
-            };
-
-            if (!mpDetectorRef.current) {
-              activeEngine = "OpenCV Haar";
-              faceVisible = true;
-              modelConfidence = Math.max(modelConfidence, 0.88);
+        } else if (cvReadyRef.current && faceCascadeRef.current) {
+          // 2. Fallback ONLY when MediaPipe is unavailable: OpenCV Haar Cascade
+          const cv = cvReadyRef.current;
+          const wCtx = workCanvas.getContext("2d", { willReadFrequently: true });
+          if (wCtx) {
+            const targetW = 320;
+            const targetH = Math.max(180, Math.round((video.videoHeight / video.videoWidth) * targetW));
+            if (workCanvas.width !== targetW || workCanvas.height !== targetH) {
+              workCanvas.width = targetW;
+              workCanvas.height = targetH;
             }
+            wCtx.drawImage(video, 0, 0, targetW, targetH);
 
-            // Verify eyes inside upper 65% of detected face ROI
-            if (eyeCascadeRef.current) {
-              let roiMat: any = null;
-              let eyesVec: any = null;
-              let minEyeSize: any = null;
-              let maxEyeSize: any = null;
-              try {
-                const upperRect = new cv.Rect(
-                  fRect.x,
-                  fRect.y,
-                  fRect.width,
-                  Math.max(20, Math.floor(fRect.height * 0.65))
-                );
-                roiMat = gray.roi(upperRect);
-                eyesVec = new cv.RectVector();
-                minEyeSize = new cv.Size(12, 12);
-                maxEyeSize = new cv.Size(0, 0);
-                eyeCascadeRef.current.detectMultiScale(
-                  roiMat,
-                  eyesVec,
-                  1.1,
-                  2,
-                  0,
-                  minEyeSize,
-                  maxEyeSize
-                );
-                if (eyesVec.size() >= 1 && !mpDetectorRef.current) {
-                  eyesVisible = true;
-                  gazeCentered = true;
-                  reasonText = "OpenCV face & eyes detected";
-                }
-              } finally {
-                if (roiMat) roiMat.delete();
-                if (eyesVec) eyesVec.delete();
-                if (minEyeSize) minEyeSize.delete();
-                if (maxEyeSize) maxEyeSize.delete();
-              }
-            } else if (!mpDetectorRef.current) {
+            src = cv.imread(workCanvas);
+            gray = new cv.Mat();
+            cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY, 0);
+            cv.equalizeHist(gray, gray);
+
+            facesVec = new cv.RectVector();
+            minFaceSize = new cv.Size(36, 36);
+            maxFaceSize = new cv.Size(0, 0);
+            faceCascadeRef.current.detectMultiScale(gray, facesVec, 1.15, 3, 0, minFaceSize, maxFaceSize);
+
+            activeEngine = "OpenCV Haar";
+            if (facesVec.size() > 0) {
+              const fRect = facesVec.get(0);
+              const scaleX = video.videoWidth / targetW;
+              const scaleY = video.videoHeight / targetH;
+              opencvFaceRect = {
+                x: fRect.x * scaleX,
+                y: fRect.y * scaleY,
+                width: fRect.width * scaleX,
+                height: fRect.height * scaleY,
+              };
+              faceVisible = true;
               eyesVisible = true;
               gazeCentered = true;
+              modelConfidence = 0.88;
+              reasonText = "Face detected via OpenCV";
             }
           }
         }
 
-        // -------------------------------------------------------------
-        // 3. Optional Posture Check (Teachable Machine) - NEVER overrides absent face!
-        // -------------------------------------------------------------
-        let sortedPredictions: { className: string; probability: number }[] = [];
-        if (faceVisible && tmModelRef.current) {
-          try {
-            const tmPreds = await tmModelRef.current.predict(video);
-            sortedPredictions = [...tmPreds].sort((a, b) => b.probability - a.probability);
-            const top = sortedPredictions[0];
-            if (top) {
-              const cls = top.className.toLowerCase();
-              if ((cls.includes("distracted") || cls.includes("confused")) && top.probability >= 0.8) {
-                gazeCentered = false;
-                reasonText = `Posture classified as ${top.className} (${Math.round(top.probability * 100)}%)`;
-              }
-              modelConfidence = Math.round(((modelConfidence + top.probability) / 2) * 100) / 100;
-            }
-          } catch {
-            // Optional TM prediction error ignored
-          }
-        }
-
-        // If neither MediaPipe nor OpenCV detected a face, NEVER fall back to TM "Focused"!
         if (!mpDetectorRef.current && !faceCascadeRef.current) {
-          reasonText = "No vision engine available yet";
+          reasonText = "Loading vision engine...";
         } else if (!faceVisible) {
           eyesVisible = false;
           gazeCentered = false;
@@ -616,9 +622,6 @@ const FocusDetection = ({
           reasonText = "No face visible — student moved away from desk";
         }
 
-        // -------------------------------------------------------------
-        // 4. Unified State & Sustained Distraction / Desk-Leave Alerts
-        // -------------------------------------------------------------
         const isCurrentlyFocused = faceVisible && eyesVisible && gazeCentered;
         const presenceStatus: VisionPresenceStatus = !faceVisible
           ? "moved_from_desk"
@@ -683,7 +686,6 @@ const FocusDetection = ({
 
         if (isMountedRef.current) {
           setFaceDetected(faceVisible);
-          setEyesDetected(eyesVisible && gazeCentered);
           setAwayCounter(Math.round(Math.max(absentSecondsRef.current, awaySecondsRef.current)));
           setStatusReason(reasonText);
           setFocusState({
@@ -692,7 +694,6 @@ const FocusDetection = ({
             status: "detecting",
             presenceStatus,
             engineLabel: activeEngine,
-            predictions: sortedPredictions,
           });
         }
 
@@ -708,7 +709,7 @@ const FocusDetection = ({
           });
         }
       } catch (loopErr) {
-        console.warn("Detection loop warning:", loopErr);
+        console.warn("Detection loop notice:", loopErr);
       } finally {
         if (src) src.delete();
         if (gray) gray.delete();
@@ -720,15 +721,16 @@ const FocusDetection = ({
       if (isMountedRef.current && isDetectingRef.current) {
         loopTimerRef.current = setTimeout(() => {
           rafRef.current = requestAnimationFrame(detect);
-        }, 500);
+        }, 750);
       }
     };
 
     detect();
   }, [absentThresholdSeconds, lookingAwayThresholdSeconds]);
 
-  // Main Initialization Pipeline
+  // Main Initialization Pipeline (race-safe across React StrictMode double mounts)
   const initPipeline = useCallback(async () => {
+    const runId = ++initRunIdRef.current;
     if (!isMountedRef.current) return;
 
     isDetectingRef.current = false;
@@ -753,10 +755,14 @@ const FocusDetection = ({
     });
 
     try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw Object.assign(new Error("Camera API unavailable in this browser."), { name: "NotFoundError" });
+      }
+
       let stream: MediaStream | null = null;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
+          video: { width: { ideal: 480 }, height: { ideal: 360 }, frameRate: { ideal: 15, max: 24 }, facingMode: "user" },
         });
       } catch (constraintErr: any) {
         if (
@@ -770,8 +776,8 @@ const FocusDetection = ({
         stream = await navigator.mediaDevices.getUserMedia({ video: true });
       }
 
-      if (!isMountedRef.current || !stream) {
-        if (stream) stream.getTracks().forEach((track) => track.stop());
+      if (!isMountedRef.current || initRunIdRef.current !== runId || !stream) {
+        stream?.getTracks().forEach((track) => track.stop());
         return;
       }
 
@@ -780,98 +786,68 @@ const FocusDetection = ({
         videoRef.current.srcObject = stream;
         try {
           await videoRef.current.play();
-        } catch (playErr) {
-          console.warn("Video autoplay notice:", playErr);
+        } catch {
+          // autoplay may resolve quietly when ready
         }
       }
 
       setFocusState((prev) => ({
         ...prev,
         status: "loading",
-        loadingStage: "Loading Face & Eye Detection models...",
+        loadingStage: "Loading Face & Eye Detection AI...",
       }));
 
-      // Load Primary MediaPipe Face & Eye Landmark Detector first (fast & local)
+      // 1. Initialize Primary MediaPipe detector
       try {
-        mpDetectorRef.current = await initMediaPipeFaceDetector();
+        const detector = await initMediaPipeFaceDetector(runId);
+        if (detector && isMountedRef.current && initRunIdRef.current === runId) {
+          mpDetectorRef.current = detector;
+        }
       } catch (mpErr) {
         console.warn("MediaPipe init fallback to OpenCV:", mpErr);
       }
 
-      // Load local OpenCV Haar Cascades (async secondary eye verifier / fallback)
-      (async () => {
-        try {
-          const cv = await initLocalOpenCV();
-          if (cv && isMountedRef.current) {
-            cvReadyRef.current = cv;
-            const okFace = await loadXmlToOpenCV(
-              cv,
-              "/models/haarcascade_frontalface_default.xml",
-              "haarcascade_frontalface_default.xml"
-            );
-            const okEye = await loadXmlToOpenCV(
-              cv,
-              "/models/haarcascade_eye.xml",
-              "haarcascade_eye.xml"
-            );
-            if (okFace) {
-              const fc = new cv.CascadeClassifier();
-              if (fc.load("haarcascade_frontalface_default.xml")) {
-                faceCascadeRef.current = fc;
-              } else {
-                fc.delete();
-              }
-            }
-            if (okEye) {
-              const ec = new cv.CascadeClassifier();
-              if (ec.load("haarcascade_eye.xml")) {
-                eyeCascadeRef.current = ec;
-              } else {
-                ec.delete();
-              }
-            }
-          }
-        } catch (cvErr) {
-          console.warn("Local OpenCV optional load warning:", cvErr);
-        }
-      })();
+      if (!isMountedRef.current || initRunIdRef.current !== runId) return;
 
-      // Load optional Teachable Machine posture model silently in background
-      (async () => {
+      // 2. Load OpenCV Haar Cascade ONLY if MediaPipe failed to initialize
+      if (!mpDetectorRef.current) {
+        setFocusState((prev) => ({
+          ...prev,
+          status: "loading",
+          loadingStage: "Initializing fallback OpenCV vision engine...",
+        }));
         try {
-          let tmModel: any = null;
-          try {
-            tmModel = await tmImage.load(
-              window.location.origin + "/models/model.json",
-              window.location.origin + "/models/metadata.json"
-            );
-          } catch {
-            tmModel = await tmImage.load(
-              window.location.origin + "/model/model.json",
-              window.location.origin + "/model/metadata.json"
-            );
+          const ok = await initFallbackOpenCV(runId);
+          if (!ok && isMountedRef.current && initRunIdRef.current === runId) {
+            throw new Error("Both MediaPipe and OpenCV vision engines failed to load.");
           }
-          if (tmModel && isMountedRef.current) {
-            tmModelRef.current = tmModel;
+        } catch (cvErr: any) {
+          if (isMountedRef.current && initRunIdRef.current === runId) {
+            setFocusState({
+              isFocused: false,
+              confidence: 0,
+              status: "error",
+              presenceStatus: "moved_from_desk",
+              error: cvErr?.message || "Failed to load AI face detection model.",
+            });
           }
-        } catch {
-          // Optional TM model unavailable
+          return;
         }
-      })();
+      }
 
-      if (isMountedRef.current) {
+      if (isMountedRef.current && initRunIdRef.current === runId) {
         startDetectionLoop();
       }
     } catch (err: any) {
       console.error("Camera init error:", err);
-      if (isMountedRef.current) {
+      if (isMountedRef.current && initRunIdRef.current === runId) {
         let msg = err.message || "Failed to initialize camera.";
         if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
           msg =
             "Camera permission was denied. Allow Camera access in your browser address bar and click Retry.";
         } else if (err.name === "NotFoundError" || err.name === "DevicesNotFoundError") {
           msg =
-            "No webcam found or camera shutter is closed. Check your physical webcam switch and click Retry.";
+            "No webcam found or camera shutter is closed. Check your webcam or continue without camera.";
         } else if (err.name === "NotReadableError" || err.name === "TrackStartError") {
           msg = "Camera is busy in another app (Zoom/Meet/Teams). Close it and click Retry.";
         }
@@ -884,15 +860,17 @@ const FocusDetection = ({
         });
       }
     }
-  }, [initMediaPipeFaceDetector, initLocalOpenCV, startDetectionLoop]);
+  }, [initMediaPipeFaceDetector, initFallbackOpenCV, startDetectionLoop]);
 
   useEffect(() => {
     isMountedRef.current = true;
     initPipeline();
 
     return () => {
+      initRunIdRef.current++;
       isMountedRef.current = false;
       isDetectingRef.current = false;
+      mpResolveRef.current = null;
 
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
@@ -922,7 +900,7 @@ const FocusDetection = ({
 
   return (
     <div className="space-y-3">
-      {/* Hidden scratch canvas for OpenCV */}
+      {/* Hidden scratch canvas for fallback OpenCV */}
       <canvas ref={workCanvasRef} className="hidden" />
 
       {/* Webcam Video + Mirrored Face/Eye Overlay */}
@@ -1097,4 +1075,5 @@ const FocusDetection = ({
   );
 };
 
+const FocusDetection = React.memo(FocusDetectionInner);
 export default FocusDetection;

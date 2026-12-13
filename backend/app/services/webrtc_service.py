@@ -27,7 +27,16 @@ def generate_webrtc_session_config(
     if can_subscribe is None:
         can_subscribe = (role == "teacher")
 
-    ice_servers = [{"urls": settings.WEBRTC_STUN_URLS}] if settings.WEBRTC_STUN_URLS else []
+    ice_servers = []
+    if settings.WEBRTC_STUN_URLS:
+        ice_servers.append({"urls": settings.WEBRTC_STUN_URLS})
+    if settings.WEBRTC_TURN_URL:
+        turn_entry: Dict[str, Any] = {"urls": settings.WEBRTC_TURN_URL}
+        if settings.WEBRTC_TURN_USERNAME:
+            turn_entry["username"] = settings.WEBRTC_TURN_USERNAME
+        if settings.WEBRTC_TURN_CREDENTIAL:
+            turn_entry["credential"] = settings.WEBRTC_TURN_CREDENTIAL
+        ice_servers.append(turn_entry)
 
     return {
         "token": f"rtc_session_{user_id}_{exam_id}",

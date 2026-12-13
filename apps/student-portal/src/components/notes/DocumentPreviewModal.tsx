@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -120,6 +121,9 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                 <DialogTitle className="text-sm sm:text-base font-extrabold text-slate-900 truncate">
                   {note.title}
                 </DialogTitle>
+                <DialogDescription className="sr-only">
+                  Previewing study document {note.title}
+                </DialogDescription>
                 <Badge
                   variant="outline"
                   className="text-[10px] uppercase font-bold bg-[#FFF2E5] text-[#D97706] border-amber-200 shrink-0"

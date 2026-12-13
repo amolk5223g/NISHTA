@@ -6,7 +6,7 @@ from fastapi import (
     APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Query, Request
 )
 from fastapi.responses import FileResponse
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_
 
 from backend.app.core.database import get_db
@@ -110,6 +110,7 @@ def format_note_response(note: ClassNote, classroom: Optional[Classroom] = None)
         title=note.title,
         description=note.description,
         subject=note.subject or (cls.subject_code if cls else None),
+        topic=getattr(note, "topic", None),
         category=note.category,
         original_filename=note.original_filename,
         file_size_bytes=note.file_size_bytes,
@@ -134,6 +135,7 @@ async def upload_class_note(
     title: str = Form(...),
     description: Optional[str] = Form(None),
     subject: Optional[str] = Form(None),
+    topic: Optional[str] = Form(None),
     category: Optional[str] = Form("Lecture Notes"),
     is_published: bool = Form(True),
     file: UploadFile = File(...),
@@ -157,6 +159,7 @@ async def upload_class_note(
     )
 
     clean_subject = subject or classroom.subject_code or "General"
+    clean_topic = topic.strip() if topic and topic.strip() else None
     clean_category = category or "Lecture Notes"
 
     new_note = ClassNote(
@@ -166,6 +169,7 @@ async def upload_class_note(
         title=title.strip(),
         description=description.strip() if description else None,
         subject=clean_subject.strip(),
+        topic=clean_topic,
         category=clean_category.strip(),
         original_filename=storage_res["original_filename"],
         stored_filename=storage_res["stored_filename"],
@@ -190,6 +194,7 @@ async def upload_multiple_class_notes(
     files: List[UploadFile] = File(...),
     category: Optional[str] = Form("Lecture Notes"),
     subject: Optional[str] = Form(None),
+    topic: Optional[str] = Form(None),
     is_published: bool = Form(True),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -200,6 +205,7 @@ async def upload_multiple_class_notes(
     classroom = verify_classroom_teacher(classroom_id, current_user, db)
 
     clean_subject = subject or classroom.subject_code or "General"
+    clean_topic = topic.strip() if topic and topic.strip() else None
     clean_category = category or "Lecture Notes"
     created_notes = []
 
@@ -226,6 +232,7 @@ async def upload_multiple_class_notes(
             title=derived_title,
             description=None,
             subject=clean_subject,
+            topic=clean_topic,
             category=clean_category,
             original_filename=storage_res["original_filename"],
             stored_filename=storage_res["stored_filename"],
@@ -267,7 +274,11 @@ def list_classroom_notes(
     """
     classroom, is_teacher = verify_classroom_access(classroom_id, current_user, db)
 
-    query = db.query(ClassNote).filter(ClassNote.classroom_id == classroom_id)
+    query = (
+        db.query(ClassNote)
+        .options(joinedload(ClassNote.classroom), joinedload(ClassNote.teacher))
+        .filter(ClassNote.classroom_id == classroom_id)
+    )
 
     # Students only see published notes
     if not is_teacher:
@@ -286,6 +297,7 @@ def list_classroom_notes(
                 ClassNote.title.ilike(search_filter),
                 ClassNote.description.ilike(search_filter),
                 ClassNote.subject.ilike(search_filter),
+                ClassNote.topic.ilike(search_filter),
                 ClassNote.original_filename.ilike(search_filter),
             )
         )
@@ -293,6 +305,50 @@ def list_classroom_notes(
     # Order newest first
     notes = query.order_by(ClassNote.created_at.desc()).all()
     return [format_note_response(n, classroom) for n in notes]
+
+
+@router.get("/notes/teacher/all", response_model=List[ClassNoteResponse])
+def list_all_teacher_notes(
+    classroom_id: Optional[str] = Query(None),
+    subject: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_teacher),
+    db: Session = Depends(get_db)
+):
+    """
+    Lists all study materials uploaded across classrooms owned by the authenticated teacher.
+    """
+    query = (
+        db.query(ClassNote)
+        .options(joinedload(ClassNote.classroom), joinedload(ClassNote.teacher))
+        .join(Classroom, ClassNote.classroom_id == Classroom.id)
+        .filter(Classroom.teacher_id == current_user.id)
+    )
+
+    if classroom_id and classroom_id.lower() != "all":
+        query = query.filter(ClassNote.classroom_id == classroom_id)
+
+    if category and category.lower() != "all":
+        query = query.filter(ClassNote.category == category)
+
+    if subject and subject.lower() != "all":
+        query = query.filter(ClassNote.subject.ilike(f"%{subject}%"))
+
+    if search:
+        search_filter = f"%{search}%"
+        query = query.filter(
+            or_(
+                ClassNote.title.ilike(search_filter),
+                ClassNote.description.ilike(search_filter),
+                ClassNote.subject.ilike(search_filter),
+                ClassNote.topic.ilike(search_filter),
+                ClassNote.original_filename.ilike(search_filter),
+            )
+        )
+
+    notes = query.order_by(ClassNote.created_at.desc()).all()
+    return [format_note_response(n) for n in notes]
 
 
 # ==========================================
@@ -339,6 +395,8 @@ def update_note_metadata(
         note.description = payload.description.strip() if payload.description else None
     if payload.subject is not None:
         note.subject = payload.subject.strip() if payload.subject else None
+    if payload.topic is not None:
+        note.topic = payload.topic.strip() if payload.topic else None
     if payload.category is not None:
         note.category = payload.category.strip()
     if payload.is_published is not None:
@@ -485,13 +543,14 @@ def download_note_document(
 def get_student_enrolled_notes(
     search: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
+    subject: Optional[str] = Query(None),
     classroom_id: Optional[str] = Query(None),
     current_user: User = Depends(require_student),
     db: Session = Depends(get_db)
 ):
     """
     Returns all published notes from all classrooms the student is currently enrolled in.
-    Supports filtering by search query, category, or specific classroom.
+    Supports filtering by search query, category, subject, or specific classroom.
     """
     # Get all classroom IDs the student is enrolled in
     enrollments = db.query(ClassroomEnrollment.classroom_id).filter(
@@ -502,9 +561,13 @@ def get_student_enrolled_notes(
     if not enrolled_class_ids:
         return []
 
-    query = db.query(ClassNote).filter(
-        ClassNote.classroom_id.in_(enrolled_class_ids),
-        ClassNote.is_published.is_(True)
+    query = (
+        db.query(ClassNote)
+        .options(joinedload(ClassNote.classroom), joinedload(ClassNote.teacher))
+        .filter(
+            ClassNote.classroom_id.in_(enrolled_class_ids),
+            ClassNote.is_published.is_(True)
+        )
     )
 
     if classroom_id and classroom_id in enrolled_class_ids:
@@ -513,6 +576,9 @@ def get_student_enrolled_notes(
     if category and category.lower() != "all":
         query = query.filter(ClassNote.category == category)
 
+    if subject and subject.lower() != "all":
+        query = query.filter(ClassNote.subject.ilike(f"%{subject}%"))
+
     if search:
         search_filter = f"%{search}%"
         query = query.filter(
@@ -520,6 +586,7 @@ def get_student_enrolled_notes(
                 ClassNote.title.ilike(search_filter),
                 ClassNote.description.ilike(search_filter),
                 ClassNote.subject.ilike(search_filter),
+                ClassNote.topic.ilike(search_filter),
                 ClassNote.original_filename.ilike(search_filter),
             )
         )
