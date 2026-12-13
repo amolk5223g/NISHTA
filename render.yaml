@@ -35,7 +35,7 @@ services:
       - key: CORS_ORIGINS
         sync: false
       - key: CORS_ORIGIN_REGEX
-        value: '^https://.*\.vercel\.app$'
+        value: '^https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:vercel\.app|netlify\.app)$'
       - key: CLOUDINARY_CLOUD_NAME
         sync: false
       - key: CLOUDINARY_API_KEY

@@ -396,3 +396,38 @@ def test_study_materials_topic_subject_teacher_all_and_webp():
     dl = client.get(f"/api/v1/notes/{pub_note['id']}/download", headers=s_enrolled_headers)
     assert dl.status_code == 200
     assert dl.headers["content-type"].startswith("image/webp")
+
+
+
+def test_cloud_cors_allows_netlify_and_vercel_rejects_untrusted():
+    from backend.app.core.config import Settings
+
+    # Upgrade legacy template regex automatically so Netlify & Vercel both work
+    s_legacy = Settings(CORS_ORIGIN_REGEX=r"^https://.*\.vercel\.app$")
+    assert "netlify\\.app" in s_legacy.effective_cors_origin_regex()
+
+    # Preflight checks against configured FastAPI app
+    for origin in [
+        "https://sensational-scone-5ab780.netlify.app",
+        "https://nishtha-student.vercel.app",
+        "http://172.20.10.4:5173",
+    ]:
+        res = client.options(
+            "/api/v1/auth/register",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert res.status_code == 200, f"CORS rejected {origin}: {res.text}"
+        assert res.headers.get("access-control-allow-origin") == origin
+
+    evil = client.options(
+        "/api/v1/auth/register",
+        headers={
+            "Origin": "https://netlify.app.evil-attacker.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert evil.status_code == 400

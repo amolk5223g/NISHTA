@@ -62,7 +62,8 @@ class Settings(BaseSettings):
     WEBRTC_TURN_USERNAME: Union[str, None] = None
     WEBRTC_TURN_CREDENTIAL: Union[str, None] = None
 
-    # CORS
+    # CORS & Frontend Origins
+    FRONTEND_URL: Union[str, None] = None
     CORS_ORIGIN_REGEX: Union[str, None] = None
     CORS_ORIGINS: Union[str, List[str]] = [
         "http://localhost:5173",
@@ -76,6 +77,30 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5176",
         "http://127.0.0.1:3000"
     ]
+
+    def effective_cors_origins(self) -> List[str]:
+        origins = [str(o).strip().rstrip("/") for o in (self.CORS_ORIGINS or []) if str(o).strip()]
+        if self.FRONTEND_URL and self.FRONTEND_URL.strip():
+            for part in self.FRONTEND_URL.split(","):
+                clean = part.strip().rstrip("/")
+                if clean and clean not in origins:
+                    origins.append(clean)
+        return origins
+
+    def effective_cors_origin_regex(self) -> str:
+        cloud_regex = r"https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:vercel\.app|netlify\.app)"
+        default_regex = (
+            r"^(?:https?://(?:localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+|192\.168\.\d+\.\d+)(?::\d+)?"
+            rf"|{cloud_regex}"
+            r"|capacitor://localhost|http://localhost)$"
+        )
+        raw = (self.CORS_ORIGIN_REGEX or "").strip()
+        if not raw or raw in (r"^https://.*\.vercel\.app$", r"^https://.*\.vercel\.app$/"):
+            return default_regex
+        if "netlify" in raw:
+            return raw
+        # Preserve any user/environment CORS regex while ensuring hosted Netlify/Vercel frontends are permitted
+        return rf"(?:{raw})|(?:^{cloud_regex}$)"
 
     def effective_supabase_jwks_url(self) -> str:
         if self.SUPABASE_JWKS_URL and self.SUPABASE_JWKS_URL.strip():
