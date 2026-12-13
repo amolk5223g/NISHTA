@@ -1,0 +1,94 @@
+{
+  "schemaVersion": "1.0",
+  "examType": "lab",
+  "title": "Practical Programming Lab Exam Question Bank",
+  "questions": [
+    {
+      "question_text": "Sum of Two Integers: Read two space-separated integers a and b from standard input and print their sum.",
+      "question_type": "coding",
+      "marks": 10,
+      "constraints": "Input: Single line containing two space-separated integers a and b (-10^9 <= a, b <= 10^9).\nOutput: Print a single integer equal to a + b.",
+      "sample_input": "12 30",
+      "sample_output": "42",
+      "allowed_languages": ["python", "c", "cpp", "java"],
+      "starter_code": {
+        "python": "a, b = map(int, input().split())\nprint(a + b)\n",
+        "c": "#include <stdio.h>\n\nint main(void) {\n    long long a, b;\n    if (scanf(\"%lld %lld\", &a, &b) == 2) {\n        printf(\"%lld\\n\", a + b);\n    }\n    return 0;\n}\n",
+        "cpp": "#include <iostream>\nusing namespace std;\n\nint main() {\n    long long a, b;\n    if (cin >> a >> b) {\n        cout << (a + b) << endl;\n    }\n    return 0;\n}\n",
+        "java": "import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        if (sc.hasNextLong()) {\n            long a = sc.nextLong();\n            long b = sc.nextLong();\n            System.out.println(a + b);\n        }\n    }\n}\n"
+      },
+      "test_cases": [
+        { "input": "12 30", "expected_output": "42", "is_hidden": false, "marks": 2 },
+        { "input": "-5 8", "expected_output": "3", "is_hidden": false, "marks": 2 },
+        { "input": "0 0", "expected_output": "0", "is_hidden": true, "marks": 3 },
+        { "input": "100000 250000", "expected_output": "350000", "is_hidden": true, "marks": 3 }
+      ],
+      "explanation": "Parse both integers from STDIN and print their arithmetic sum."
+    },
+    {
+      "question_text": "Even or Odd Classifier: Read an integer N from standard input. Print 'Even' if N is divisible by 2, otherwise print 'Odd'.",
+      "question_type": "coding",
+      "marks": 10,
+      "constraints": "Input: A single integer N (-10^6 <= N <= 10^6).\nOutput: Print exactly Even or Odd.",
+      "sample_input": "14",
+      "sample_output": "Even",
+      "allowed_languages": ["python", "c", "cpp", "java"],
+      "starter_code": {
+        "python": "n = int(input().strip())\n# Write your solution below\n",
+        "c": "#include <stdio.h>\n\nint main(void) {\n    int n;\n    scanf(\"%d\", &n);\n    // Print Even or Odd\n    return 0;\n}\n",
+        "cpp": "#include <iostream>\nusing namespace std;\n\nint main() {\n    int n;\n    cin >> n;\n    // Print Even or Odd\n    return 0;\n}\n",
+        "java": "import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        int n = sc.nextInt();\n        // Print Even or Odd\n    }\n}\n"
+      },
+      "test_cases": [
+        { "input": "14", "expected_output": "Even", "is_hidden": false, "marks": 2 },
+        { "input": "7", "expected_output": "Odd", "is_hidden": false, "marks": 2 },
+        { "input": "0", "expected_output": "Even", "is_hidden": true, "marks": 3 },
+        { "input": "-11", "expected_output": "Odd", "is_hidden": true, "marks": 3 }
+      ],
+      "explanation": "Check n % 2 == 0 and print Even or Odd."
+    },
+    {
+      "question_text": "Factorial Calculator: Read a non-negative integer N (0 <= N <= 12) and print N! (factorial of N).",
+      "question_type": "coding",
+      "marks": 15,
+      "constraints": "Input: Integer N (0 <= N <= 12).\nOutput: Single integer representing N factorial. Note that 0! = 1.",
+      "sample_input": "5",
+      "sample_output": "120",
+      "allowed_languages": ["python", "c", "cpp", "java"],
+      "starter_code": {
+        "python": "n = int(input().strip())\n# Compute factorial of n\n",
+        "c": "#include <stdio.h>\n\nint main(void) {\n    int n;\n    scanf(\"%d\", &n);\n    return 0;\n}\n",
+        "cpp": "#include <iostream>\nusing namespace std;\n\nint main() {\n    int n;\n    cin >> n;\n    return 0;\n}\n",
+        "java": "import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        int n = sc.nextInt();\n    }\n}\n"
+      },
+      "test_cases": [
+        { "input": "5", "expected_output": "120", "is_hidden": false, "marks": 3 },
+        { "input": "0", "expected_output": "1", "is_hidden": false, "marks": 4 },
+        { "input": "7", "expected_output": "5040", "is_hidden": true, "marks": 4 },
+        { "input": "10", "expected_output": "3628800", "is_hidden": true, "marks": 4 }
+      ],
+      "explanation": "Multiply integers from 1 to N iteratively (with 0! = 1)."
+    },
+    {
+      "question_text": "Array Maximum Finder: First read an integer N (1 <= N <= 1000), followed by N space-separated integers on the next line. Print the maximum value among them.",
+      "question_type": "coding",
+      "marks": 15,
+      "constraints": "Input: Line 1 = integer N. Line 2 = N integers.\nOutput: Single integer (maximum element).",
+      "sample_input": "5\n4 9 1 17 3",
+      "sample_output": "17",
+      "allowed_languages": ["python", "c", "cpp", "java"],
+      "starter_code": {
+        "python": "n = int(input().strip())\narr = list(map(int, input().split()))\nprint(max(arr))\n",
+        "c": "#include <stdio.h>\n\nint main(void) {\n    int n;\n    scanf(\"%d\", &n);\n    return 0;\n}\n",
+        "cpp": "#include <iostream>\n#include <vector>\nusing namespace std;\n\nint main() {\n    int n;\n    cin >> n;\n    return 0;\n}\n",
+        "java": "import java.util.*;\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        int n = sc.nextInt();\n    }\n}\n"
+      },
+      "test_cases": [
+        { "input": "5\n4 9 1 17 3", "expected_output": "17", "is_hidden": false, "marks": 5 },
+        { "input": "4\n-10 -3 -50 -7", "expected_output": "-3", "is_hidden": false, "marks": 5 },
+        { "input": "1\n99", "expected_output": "99", "is_hidden": true, "marks": 5 }
+      ],
+      "explanation": "Initialize max with the first element (handle negative values safely) and update across remaining elements."
+    }
+  ]
+}

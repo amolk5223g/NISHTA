@@ -88,18 +88,43 @@ export function useWebRTCStream({ role, sendMessage, lastMessage }: UseWebRTCStr
   );
 
   // --- Student Actions ---
+  const startScreenShare = useCallback(async () => {
+    if (localStreamRef.current && localStreamRef.current.getVideoTracks().some((t) => t.readyState === "live")) {
+      setIsSharing(true);
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      throw new Error("Screen capture is not supported in this browser context.");
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: "monitor" },
+      audio: false,
+    });
+    localStreamRef.current = stream;
+    setIsSharing(true);
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      track.onended = () => {
+        cleanup();
+      };
+    }
+  }, [cleanup]);
+
   const acceptScreenShare = useCallback(async () => {
     if (!incomingRequest) return;
     const { teacher_id, exam_id } = incomingRequest;
 
     try {
-      // 1. Prompt browser display media
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { displaySurface: "monitor" },
-        audio: false,
-      });
+      // Reuse active screen stream if student already authorized screen capture
+      let stream = localStreamRef.current;
+      if (!stream || !stream.getVideoTracks().some((t) => t.readyState === "live")) {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { displaySurface: "monitor" },
+          audio: false,
+        });
+        localStreamRef.current = stream;
+      }
 
-      localStreamRef.current = stream;
       setIsSharing(true);
       setActivePeerId(teacher_id);
       setIncomingRequest(null);
@@ -266,7 +291,7 @@ export function useWebRTCStream({ role, sendMessage, lastMessage }: UseWebRTCStr
     activePeerId,
     isCameraActive: false,
     isMobile: false,
-    startScreenShare: acceptScreenShare,
+    startScreenShare,
     startCameraStream: async () => {},
     stopCameraShare: () => {},
     acceptScreenShare,

@@ -71,6 +71,53 @@ CANONICAL_EXAM_QUESTIONS_TEMPLATE: Dict[str, Any] = {
 }
 
 
+CANONICAL_LAB_EXAM_QUESTIONS_TEMPLATE: Dict[str, Any] = {
+    "schemaVersion": "1.0",
+    "examType": "lab",
+    "questions": [
+        {
+            "question_text": "Sum of Two Integers: Read two space-separated integers a and b from STDIN and print a + b.",
+            "question_type": "coding",
+            "marks": 10,
+            "constraints": "Input: Two space-separated integers a, b (-10^9 <= a, b <= 10^9).\nOutput: Single integer a + b.",
+            "sample_input": "12 30",
+            "sample_output": "42",
+            "allowed_languages": ["python", "c", "cpp", "java"],
+            "starter_code": {
+                "python": "a, b = map(int, input().split())\nprint(a + b)\n",
+                "c": "#include <stdio.h>\nint main(void) {\n    long long a, b;\n    if (scanf(\"%lld %lld\", &a, &b) == 2) printf(\"%lld\\n\", a + b);\n    return 0;\n}\n",
+                "cpp": "#include <iostream>\nusing namespace std;\nint main() {\n    long long a, b;\n    if (cin >> a >> b) cout << (a + b) << endl;\n    return 0;\n}\n",
+                "java": "import java.util.*;\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n        if (sc.hasNextLong()) System.out.println(sc.nextLong() + sc.nextLong());\n    }\n}\n"
+            },
+            "test_cases": [
+                {"input": "12 30", "expected_output": "42", "is_hidden": False, "marks": 3},
+                {"input": "-5 8", "expected_output": "3", "is_hidden": False, "marks": 3},
+                {"input": "100000 250000", "expected_output": "350000", "is_hidden": True, "marks": 4}
+            ],
+            "explanation": "Read two integers from STDIN and print their arithmetic sum."
+        },
+        {
+            "question_text": "Factorial Calculator: Read a non-negative integer N (0 <= N <= 12) and print N!.",
+            "question_type": "coding",
+            "marks": 10,
+            "constraints": "Input: Integer N (0 <= N <= 12).\nOutput: Factorial of N (0! = 1).",
+            "sample_input": "5",
+            "sample_output": "120",
+            "allowed_languages": ["python", "c", "cpp", "java"],
+            "starter_code": {
+                "python": "n = int(input().strip())\nans = 1\nfor i in range(2, n + 1):\n    ans *= i\nprint(ans)\n"
+            },
+            "test_cases": [
+                {"input": "5", "expected_output": "120", "is_hidden": False, "marks": 3},
+                {"input": "0", "expected_output": "1", "is_hidden": False, "marks": 3},
+                {"input": "10", "expected_output": "3628800", "is_hidden": True, "marks": 4}
+            ],
+            "explanation": "Compute the product from 1 to N iteratively."
+        }
+    ]
+}
+
+
 def generate_exam_code() -> str:
     return secrets.token_hex(3).upper()
 
@@ -142,8 +189,13 @@ def get_or_create_student_question_assignments(
 
 
 @router.get("/questions/template")
-def get_exam_questions_template(current_user: User = Depends(require_teacher)):
-    """Returns canonical JSON question dataset template covering all supported question types."""
+def get_exam_questions_template(
+    exam_type: Optional[str] = None,
+    current_user: User = Depends(require_teacher)
+):
+    """Returns canonical JSON question dataset template (theory or lab coding format)."""
+    if exam_type and exam_type.strip().lower() == "lab":
+        return CANONICAL_LAB_EXAM_QUESTIONS_TEMPLATE
     return CANONICAL_EXAM_QUESTIONS_TEMPLATE
 
 
@@ -931,7 +983,7 @@ def import_questions_json(
             errors.append({"index": idx, "message": f"{prefix}: Question must be an object."})
             continue
 
-        q_text = str(q.get("question_text") or q.get("question") or "").strip()
+        q_text = str(q.get("question_text") or q.get("question") or q.get("title") or "").strip()
         q_type = str(q.get("question_type") or q.get("type") or "mcq").strip().lower()
         options = q.get("options") if isinstance(q.get("options"), list) else []
         options = [str(o) for o in options]
@@ -939,6 +991,15 @@ def import_questions_json(
         correct_answers = q.get("correct_answers") if isinstance(q.get("correct_answers"), list) else []
         marks = int(q.get("marks") or 1)
         explanation = q.get("explanation")
+
+        raw_tcs = q.get("test_cases") if q.get("test_cases") is not None else q.get("testCases")
+        normalized_tcs = []
+        raw_langs = q.get("allowed_languages") if q.get("allowed_languages") is not None else q.get("allowedLanguages")
+        allowed_langs = [str(l).strip().lower() for l in raw_langs] if isinstance(raw_langs, list) and raw_langs else ["c", "cpp", "java", "python"]
+        raw_starter = q.get("starter_code") if q.get("starter_code") is not None else q.get("starterCode")
+        starter_code = raw_starter if isinstance(raw_starter, dict) else {}
+        sample_in = q.get("sample_input") if q.get("sample_input") is not None else q.get("sampleInput")
+        sample_out = q.get("sample_output") if q.get("sample_output") is not None else q.get("sampleOutput")
 
         q_errs = []
         if not q_text or len(q_text) < 2:
@@ -968,7 +1029,24 @@ def import_questions_json(
             if not correct_answers:
                 q_errs.append("Short-answer requires at least one entry in correct_answers.")
         elif q_type == "coding":
-            pass
+            if raw_tcs is not None:
+                if not isinstance(raw_tcs, list):
+                    q_errs.append("test_cases must be an array.")
+                else:
+                    for tc_i, tc in enumerate(raw_tcs):
+                        if not isinstance(tc, dict):
+                            q_errs.append(f"Test case #{tc_i + 1} must be an object.")
+                            continue
+                        exp_out = tc.get("expected_output", tc.get("expectedOutput"))
+                        if exp_out is None:
+                            q_errs.append(f"Test case #{tc_i + 1} requires expected_output.")
+                            continue
+                        normalized_tcs.append({
+                            "input": str(tc.get("input", "")),
+                            "expected_output": str(exp_out),
+                            "is_hidden": bool(tc.get("is_hidden", tc.get("isHidden", False))),
+                            "marks": int(tc.get("marks") or 1),
+                        })
         else:
             q_errs.append(f"Unsupported question_type '{q_type}'.")
 
@@ -983,12 +1061,12 @@ def import_questions_json(
                 "correct_answers": correct_answers,
                 "marks": marks,
                 "explanation": str(explanation).strip() if explanation else None,
-                "test_cases": q.get("test_cases") or [],
+                "test_cases": normalized_tcs,
                 "constraints": q.get("constraints"),
-                "sample_input": q.get("sample_input"),
-                "sample_output": q.get("sample_output"),
-                "allowed_languages": q.get("allowed_languages") or ["c", "cpp", "java", "python"],
-                "starter_code": q.get("starter_code") or {}
+                "sample_input": sample_in,
+                "sample_output": sample_out,
+                "allowed_languages": allowed_langs,
+                "starter_code": starter_code
             })
 
     if preview:

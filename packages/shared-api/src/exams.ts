@@ -152,7 +152,10 @@ export const examsApi = {
       method: "DELETE",
     }),
 
-  getQuestionsTemplate: () => apiClient<any>("/exams/questions/template"),
+  getQuestionsTemplate: (examType?: "normal" | "lab") =>
+    apiClient<any>(
+      examType ? `/exams/questions/template?exam_type=${encodeURIComponent(examType)}` : "/exams/questions/template"
+    ),
 
   importQuestionsJson: (examId: string, payload: any, preview: boolean = false) =>
     apiClient<any>(`/exams/${examId}/questions/import-json?preview=${preview}`, {

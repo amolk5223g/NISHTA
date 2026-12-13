@@ -498,14 +498,61 @@ export const TeacherExamDetail: React.FC = () => {
     }
   };
 
-  const handleDownloadTemplate = async () => {
+  const handleDownloadTemplate = async (forceType?: "normal" | "lab") => {
     try {
-      const tpl = await examsApi.getQuestionsTemplate();
+      const targetType = forceType || (exam?.exam_type === "lab" ? "lab" : "normal");
+      const tpl = await examsApi.getQuestionsTemplate(targetType);
       setJsonText(JSON.stringify(tpl, null, 2));
       setJsonPreviewResult(null);
-      toast.info("Loaded canonical template into editor");
+      toast.info(
+        targetType === "lab"
+          ? "Loaded Lab Exam coding template (programs, starter code & test cases)"
+          : "Loaded theory question JSON template"
+      );
     } catch {
       toast.error("Failed to load template");
+    }
+  };
+
+  const handleDownloadSampleJsonFile = async () => {
+    try {
+      const targetType = exam?.exam_type === "lab" ? "lab" : "normal";
+      const tpl = await examsApi.getQuestionsTemplate(targetType);
+      const blob = new Blob([JSON.stringify(tpl, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download =
+        targetType === "lab"
+          ? "practical_lab_exam_questions.json"
+          : "theory_exam_questions_template.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success("Downloaded JSON file");
+    } catch {
+      toast.error("Failed to download JSON template file");
+    }
+  };
+
+  const handleJsonFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      setJsonText(JSON.stringify(parsed, null, 2));
+      if (effectiveExamId) {
+        const res = await examsApi.importQuestionsJson(effectiveExamId, parsed, true);
+        setJsonPreviewResult(res);
+        if (res.errors && res.errors.length > 0) {
+          toast.warning(`Loaded ${file.name} (${res.errors.length} validation issue(s))`);
+        } else {
+          toast.success(`Loaded ${file.name}: ${res.total_valid} question(s) validated!`);
+        }
+      }
+    } catch (err: any) {
+      toast.error(err.message || "Invalid JSON file");
     }
   };
 
@@ -1482,19 +1529,70 @@ export const TeacherExamDetail: React.FC = () => {
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-3">
-            <Button size="sm" variant="outline" onClick={handleDownloadTemplate} className="text-xs rounded-xl">
-              Load Canonical JSON Template
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                Upload .json File
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleJsonFileUpload}
+                  className="hidden"
+                />
+              </label>
+
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => handleDownloadTemplate("lab")}
+                className="text-xs rounded-xl gap-1.5"
+              >
+                <Terminal className="w-3.5 h-3.5 text-[#16A34A]" />
+                Load Lab Coding Template
+              </Button>
+
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => handleDownloadTemplate("normal")}
+                className="text-xs rounded-xl"
+              >
+                Load Theory Template
+              </Button>
+
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={handleDownloadSampleJsonFile}
+                className="text-xs rounded-xl gap-1"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Sample JSON
+              </Button>
+            </div>
             <Textarea
               value={jsonText}
               onChange={(e) => setJsonText(e.target.value)}
               rows={10}
-              placeholder='Paste JSON array or {"questions": [...]}'
+              placeholder='Upload practical_lab_exam_questions.json or paste {"questions": [...]}'
               className="font-mono text-xs rounded-xl"
             />
             {jsonPreviewResult && (
-              <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 text-xs">
-                Valid: {jsonPreviewResult.total_valid} • Errors: {jsonPreviewResult.total_invalid || 0}
+              <div className="p-3 rounded-xl bg-stone-50 border border-stone-200 text-xs space-y-1">
+                <div>
+                  Valid: <strong>{jsonPreviewResult.total_valid}</strong> • Errors:{" "}
+                  <strong>{jsonPreviewResult.total_invalid || 0}</strong>
+                </div>
+                {Array.isArray(jsonPreviewResult.errors) && jsonPreviewResult.errors.length > 0 && (
+                  <ul className="list-disc list-inside text-rose-600">
+                    {jsonPreviewResult.errors.map((er: any, idx: number) => (
+                      <li key={idx}>{er.message}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
             <DialogFooter className="gap-2">

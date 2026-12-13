@@ -3,7 +3,6 @@ import { authApi } from "@/api/auth";
 import { useAuth } from "@/context/AuthContext";
 
 const getWsBaseUrl = (): string => {
-  // 1. Check for runtime custom API server override
   if (typeof window !== "undefined") {
     const custom = localStorage.getItem("custom_api_server");
     if (custom) {
@@ -13,13 +12,11 @@ const getWsBaseUrl = (): string => {
     }
   }
 
-  // 2. Check build-time env variable
   const envUrl = import.meta.env.VITE_WS_BASE_URL;
   if (envUrl && !envUrl.includes("localhost") && !envUrl.includes("127.0.0.1")) {
     return envUrl;
   }
 
-  // 3. Fallback to browser hostname
   if (typeof window !== "undefined" && window.location) {
     const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const hostname = window.location.hostname;
@@ -42,96 +39,130 @@ export function useRealtimeSocket({ channel, onMessage, enabled = true }: Realti
   const [isConnected, setIsConnected] = useState(false);
   const [lastMessage, setLastMessage] = useState<any>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const reconnectAttemptsRef = useRef(0);
-  const isUnmountedRef = useRef(false);
 
-  // Keep latest onMessage callback in ref without triggering reconnects
   const onMessageRef = useRef(onMessage);
   useEffect(() => {
     onMessageRef.current = onMessage;
   }, [onMessage]);
 
-  const connect = useCallback(async () => {
-    if (!isAuthenticated || !enabled || isUnmountedRef.current) return;
-
-    // Prevent redundant connections if already connecting or open
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
+  useEffect(() => {
+    if (!isAuthenticated || !enabled) {
+      setIsConnected(false);
       return;
     }
 
-    try {
-      // 1. Fetch short-lived ticket
-      const ticketRes = await authApi.getWsTicket(channel);
-      if (!ticketRes.ticket || isUnmountedRef.current) return;
+    let cancelled = false;
+    let activeWs: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-      const wsBase = getWsBaseUrl();
-      const wsUrl = `${wsBase}/${channel}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
-      const ws = new WebSocket(wsUrl);
+    const scheduleReconnect = () => {
+      if (cancelled) return;
+      const delay = Math.min(2000 * Math.pow(1.5, reconnectAttemptsRef.current), 30000);
+      reconnectAttemptsRef.current += 1;
+      reconnectTimer = setTimeout(() => {
+        if (!cancelled) connect();
+      }, delay);
+    };
 
-      ws.onopen = () => {
-        if (isUnmountedRef.current) {
-          ws.close();
-          return;
-        }
-        setIsConnected(true);
-        reconnectAttemptsRef.current = 0;
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const parsed = JSON.parse(event.data);
-          setLastMessage(parsed);
-          if (onMessageRef.current) {
-            onMessageRef.current(parsed);
-          }
-        } catch (e) {
-          console.error("Failed to parse WS frame:", e);
-        }
-      };
-
-      ws.onclose = () => {
-        setIsConnected(false);
-        wsRef.current = null;
-        if (!isUnmountedRef.current && isAuthenticated && enabled) {
-          // Exponential backoff reconnect: 2s, 4s, 8s, max 30s
-          const delay = Math.min(2000 * Math.pow(1.5, reconnectAttemptsRef.current), 30000);
-          reconnectAttemptsRef.current += 1;
-          reconnectTimeoutRef.current = setTimeout(() => {
-            connect();
-          }, delay);
-        }
-      };
-
-      ws.onerror = () => {
-        ws.close();
-      };
-
-      wsRef.current = ws;
-    } catch (err) {
-      console.warn("WebSocket ticket acquisition failed:", err);
-      if (!isUnmountedRef.current && isAuthenticated && enabled) {
-        const delay = Math.min(2000 * Math.pow(1.5, reconnectAttemptsRef.current), 30000);
-        reconnectAttemptsRef.current += 1;
-        reconnectTimeoutRef.current = setTimeout(connect, delay);
+    const connect = async () => {
+      if (cancelled) return;
+      if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
+        return;
       }
-    }
-  }, [channel, enabled, isAuthenticated]);
 
-  useEffect(() => {
-    isUnmountedRef.current = false;
+      try {
+        const ticketRes = await authApi.getWsTicket(channel);
+        if (!ticketRes.ticket || cancelled) return;
+
+        const wsBase = getWsBaseUrl();
+        const wsUrl = `${wsBase}/${channel}?ticket=${encodeURIComponent(ticketRes.ticket)}`;
+        const ws = new WebSocket(wsUrl);
+        activeWs = ws;
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (cancelled) {
+            try {
+              ws.close(1000, "Component unmounted");
+            } catch {}
+            return;
+          }
+          setIsConnected(true);
+          reconnectAttemptsRef.current = 0;
+        };
+
+        ws.onmessage = (event) => {
+          if (cancelled) return;
+          try {
+            const parsed = JSON.parse(event.data);
+            setLastMessage(parsed);
+            if (onMessageRef.current) {
+              onMessageRef.current(parsed);
+            }
+          } catch (e) {
+            console.error("Failed to parse WS frame:", e);
+          }
+        };
+
+        ws.onclose = () => {
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          if (activeWs === ws) {
+            activeWs = null;
+          }
+          if (!cancelled) {
+            setIsConnected(false);
+            scheduleReconnect();
+          }
+        };
+
+        ws.onerror = () => {
+          if (!cancelled && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.close();
+            } catch {}
+          }
+        };
+      } catch {
+        if (!cancelled) {
+          scheduleReconnect();
+        }
+      }
+    };
+
     connect();
 
     return () => {
-      isUnmountedRef.current = true;
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
+      cancelled = true;
+      setIsConnected(false);
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
       }
-      if (wsRef.current) {
-        wsRef.current.close();
+      if (activeWs) {
+        const ws = activeWs;
+        activeWs = null;
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.close(1000, "Cleanup");
+          } catch {}
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          ws.onopen = () => {
+            try {
+              ws.close(1000, "Cleanup after connect");
+            } catch {}
+          };
+        }
       }
     };
-  }, [connect]);
+  }, [channel, enabled, isAuthenticated]);
 
   const send = useCallback((data: any) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {

@@ -184,6 +184,14 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     : "python";
   const currentCode = currentQuestion ? codes[currentQuestion.id] ?? "" : "";
 
+  // Keep latest onExit in ref so parent renders never re-trigger loadExamWorkspace
+  const onExitRef = useRef(onExit);
+  useEffect(() => {
+    onExitRef.current = onExit;
+  }, [onExit]);
+
+  const [screenShareSkipped, setScreenShareSkipped] = useState(false);
+
   // 1. Load Exam Data, Questions, Existing Answers & Submissions
   const loadExamWorkspace = useCallback(async () => {
     if (!examId) return;
@@ -250,11 +258,11 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
       }
     } catch (err: any) {
       toast.error(err.message || "Failed to load Lab Exam workspace");
-      onExit();
+      onExitRef.current();
     } finally {
       setLoading(false);
     }
-  }, [examId, onExit]);
+  }, [examId]);
 
   useEffect(() => {
     loadExamWorkspace();
@@ -592,8 +600,11 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
     );
   }
 
-  // Pre-Exam Screen Share Gate: If exam is active and student is not sharing screen
-  if (exam?.status === "active" && !submission && !isSharing) {
+  // Pre-Exam Screen Share Gate: Only when exam policy explicitly mandates screen_share
+  const requiresScreenShare = Boolean(
+    exam?.policy_config?.screen_share === true || exam?.policy_config?.require_screen_share === true
+  );
+  if (exam?.status === "active" && !submission && requiresScreenShare && !isSharing && !screenShareSkipped) {
     return (
       <div className="max-w-xl mx-auto my-12 p-6 rounded-3xl bg-white border border-stone-200 shadow-xl space-y-6 animate-in fade-in zoom-in-95">
         <div className="text-center space-y-2">
@@ -606,7 +617,7 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
           <h2 className="text-xl font-black text-slate-900">{exam.title}</h2>
           <p className="text-xs text-stone-500 max-w-md mx-auto">
             Supervised Coding Assessment: Your screen stream is monitored in real-time by the instructor.
-            You must grant screen share permission to enter the compiler.
+            Grant screen share permission to enter the compiler.
           </p>
         </div>
 
@@ -623,7 +634,7 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
           </ul>
         </div>
 
-        <div className="space-y-3 pt-2">
+        <div className="space-y-2.5 pt-2">
           <Button
             onClick={handleAuthorizeScreenShare}
             className="w-full h-11 text-xs font-bold bg-[#D97706] hover:bg-[#B45309] text-white rounded-xl shadow-xs gap-2"
@@ -632,8 +643,16 @@ export const StudentLabExamView: React.FC<StudentLabExamViewProps> = ({
           </Button>
 
           <Button
+            variant="outline"
+            onClick={() => setScreenShareSkipped(true)}
+            className="w-full text-xs text-slate-700 hover:text-slate-900 rounded-xl"
+          >
+            Enter Lab Exam Directly (Screen Share Optional)
+          </Button>
+
+          <Button
             variant="ghost"
-            onClick={onExit}
+            onClick={() => onExitRef.current()}
             className="w-full text-xs text-stone-500 hover:text-slate-900 rounded-xl"
           >
             <ArrowLeft className="w-3.5 h-3.5 mr-1" /> Return to Practice Sandbox

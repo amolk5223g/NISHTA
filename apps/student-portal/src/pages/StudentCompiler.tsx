@@ -233,10 +233,11 @@ export const StudentCompiler: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (activeMode === "lab_exams" && selectedLabExamId) return;
     loadWorkspaceFiles(selectedLanguage);
     loadSamples(selectedLanguage);
     setExecResult(null);
-  }, [selectedLanguage, loadWorkspaceFiles, loadSamples]);
+  }, [selectedLanguage, loadWorkspaceFiles, loadSamples, activeMode, selectedLabExamId]);
 
   // 3. Debounced Autosave
   const triggerAutosave = useCallback(
@@ -544,16 +545,18 @@ export const StudentCompiler: React.FC = () => {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [code, stdin, activeFile, selectedLanguage, compilerStatus]);
 
+  const handleExitLabExam = useCallback(() => {
+    setSelectedLabExamId(null);
+    setSearchParams({});
+    setActiveMode("practice");
+  }, [setSearchParams]);
+
   // If a Lab Exam is active, render the dedicated Lab Exam Environment
   if (activeMode === "lab_exams" && selectedLabExamId) {
     return (
       <StudentLabExamView
         examId={selectedLabExamId}
-        onExit={() => {
-          setSelectedLabExamId(null);
-          setSearchParams({});
-          setActiveMode("practice");
-        }}
+        onExit={handleExitLabExam}
       />
     );
   }
