@@ -1,0 +1,95 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * SATARK Student Portal Design System: Warm off-white & amber aesthetic.
+ */
+@layer base {
+  :root {
+    --background: 40 20% 98%;
+    --foreground: 30 10% 12%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 30 10% 12%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 30 10% 12%;
+
+    --primary: 38 92% 45%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 40 24% 95%;
+    --secondary-foreground: 35 30% 20%;
+
+    --muted: 40 16% 94%;
+    --muted-foreground: 30 8% 46%;
+
+    --accent: 38 92% 45%;
+    --accent-foreground: 0 0% 100%;
+
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 40 16% 89%;
+    --input: 40 16% 89%;
+    --ring: 38 92% 45%;
+
+    --radius: 0.875rem;
+
+    --focus-gradient: linear-gradient(135deg, hsl(38 92% 50%) 0%, hsl(28 90% 48%) 100%);
+    --success: 152 76% 36%;
+    --success-foreground: 0 0% 100%;
+    --warning: 38 92% 50%;
+    --warning-foreground: 0 0% 100%;
+
+    --sidebar-background: 40 25% 97%;
+    --sidebar-foreground: 30 10% 28%;
+    --sidebar-primary: 38 92% 45%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 36 100% 95%;
+    --sidebar-accent-foreground: 28 85% 30%;
+    --sidebar-border: 40 16% 91%;
+    --sidebar-ring: 38 92% 45%;
+  }
+
+  .dark {
+    --background: 30 8% 10%;
+    --foreground: 40 20% 96%;
+    --card: 30 8% 13%;
+    --card-foreground: 40 20% 96%;
+    --popover: 30 8% 13%;
+    --popover-foreground: 40 20% 96%;
+    --primary: 38 92% 50%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 30 8% 18%;
+    --secondary-foreground: 40 20% 96%;
+    --muted: 30 8% 18%;
+    --muted-foreground: 40 10% 65%;
+    --accent: 38 92% 50%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 30 8% 20%;
+    --input: 30 8% 20%;
+    --ring: 38 92% 50%;
+    --sidebar-background: 30 8% 11%;
+    --sidebar-foreground: 40 10% 88%;
+    --sidebar-primary: 38 92% 50%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 38 40% 18%;
+    --sidebar-accent-foreground: 38 80% 80%;
+    --sidebar-border: 30 8% 18%;
+    --sidebar-ring: 38 92% 50%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+  }
+}
